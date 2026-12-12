@@ -20,17 +20,9 @@ folder for the run, and deleted when the pipeline exits; nothing is added to
 would, and the curation report records the RCSB source. If a file with that
 name exists in the current folder, the local file is used instead.
 
-If Python cannot verify RCSB's SSL certificate (common with the python.org
-installer on macOS, which ships without CA certificates), the download is
-retried with the system `curl`, which uses the macOS keychain. Running
-"Install Certificates.command" in your Python folder under Applications fixes
-Python itself.
+### Options
 
-### Options: the whole curation in one command
-
-Every choice can be given on the command line. Anything left out is asked at the
-terminal as before; without a terminal (a script or batch job), a missing choice
-stops the run with a message naming the option to add.
+Every choice can be given on the command line. 
 
 ```bash
 python3 run_pipeline.py 7HVP --chains all --components none --delete-solvent --yes --no-open
@@ -85,7 +77,7 @@ pseudobonds. Missing residues or atoms are reported but are not repaired.
 
 `*_covalent_bonds.csv` now includes:
 
-- `bond_id`: the two stable atom identifiers, sorted so endpoint order does not matter.
+- `bond_id`: the two stable atom identifiers.
 - `bond_order`: `single`, `double`, `triple`, `aromatic`, `delocalized`, or `unknown`.
 - `is_aromatic`: `yes`, `no`, or `unknown`, recorded separately from bond order.
 - `annotation_source`: `input_chem_comp_bond`, `hydrogen_single_bond_rule`,
@@ -95,15 +87,10 @@ pseudobonds. Missing residues or atoms are reported but are not repaired.
 
 For atoms in the same residue, the worker matches the residue name and atom names
 to the original input's `_chem_comp_bond` table using ChimeraX's built-in CIF
-reader. This adds no dependency or download. Existing bonds involving hydrogen
-default to single if no template entry matches (including newly added hydrogens).
+reader. Existing bonds involving hydrogen default to single if no template entry matches (including newly added hydrogens).
 
-This is template annotation, not bond-order inference from coordinates or a
-recalculation for the selected protonation state. Aromatic templates may contain
-alternating single/double orders with the aromatic flag set on both. Missing or
-unsupported orders remain `unknown`. Inter-residue bonds, including peptide links,
-also remain `unknown` in this version; link definitions are not interpreted yet.
-The terminal and curation report warn when orders are unknown. Files without a
+Missing or unsupported orders remain `unknown`. Inter-residue bonds, including peptide links,
+also remain `unknown`. The terminal and curation report warn when orders are unknown. Files without a
 `_chem_comp_bond` table still export, with unknown heavy-atom bond orders.
 
 **Disulfides.** `is_disulfide` is `yes` for a covalent bond between two sulfur
@@ -114,13 +101,10 @@ against the disulfide (`disulf`) records in the original input's `_struct_conn`
 table: `yes` if deposited, `no` if the S--S bond exists in the model but is not
 listed; it is blank for other bonds. The curation report lists every disulfide
 pair and warns about S--S bonds not in the input and about deposited
-disulfides whose atoms are both present but unbonded. Disulfides to a
-crystallographic symmetry mate are counted in the report but cannot appear in
-the model.
+disulfides whose atoms are both present but unbonded.
 
 Annotations are stored in the CSV only. They do not change atoms, connectivity,
-the saved mmCIF, or the ChimeraX session's bond display. Run the pipeline as usual
-to generate them; there are no new prompts or options.
+the saved mmCIF, or the ChimeraX session's bond display.
 
 ## Pipeline order
 
@@ -181,8 +165,7 @@ donor--hydrogen--acceptor angle.
 ### H-bond energy filter (Mayo)
 
 Every H-bond ChimeraX finds is scored with the Mayo hydrogen-bond energy
-(Dahiyat, Gordon & Mayo 1997), implemented as in KGS (`kgs_prepare.py`), the
-form used by Kinematic Flexibility Analysis:
+(Dahiyat, Gordon & Mayo 1997).
 
 ```text
 E = D0 [5 (R0/R)^12 - 6 (R0/R)^10] F        D0 = 8.0 kcal/mol, R0 = 2.8 A
@@ -197,13 +180,10 @@ sp2 donor, sp2 acceptor:  F = cos^2(theta) cos^2(max(phi, psi))
 theta is the D-H...A angle, psi the H...A-base angle (base = the first heavy
 atom bonded to the acceptor), and phi the angle between the normals of the
 donor and acceptor-base sp2 planes (its supplement if under 90 degrees). sp2/sp3
-comes from ChimeraX's IDATM atom types, with the same table as KGS. As in KGS,
-the energy is undefined outside 2.5 <= R <= 3.9 A, for D-H...A < 90 degrees, and
+comes from ChimeraX's IDATM atom types. The energy is undefined outside 2.5 <= R <= 3.9 A, for D-H...A < 90 degrees, and
 for an sp3 donor to sp2 acceptor with H...A-base < 90 degrees.
 
-**Only H-bonds with energy below -1.0 kcal/mol are retained.** That is the
-default cutoff in KGS and the value used in Kinematic Flexibility Analysis.
-KINARI also uses the Mayo function but leaves the cutoff to the user. To change
+**Only H-bonds with energy below -1.0 kcal/mol are retained.** To change
 it, edit `MAYO_ENERGY_CUTOFF_KCAL` in `chimerax_pipeline_worker.py`. The
 pseudobonds of other H-bonds are deleted before the session is saved, so the
 `.cxs` session shows only retained H-bonds. Atoms, covalent bonds, and residues
@@ -215,13 +195,6 @@ are checked to be unchanged.
 energy could not be computed: no explicit hydrogen, unsupported atom type, or
 geometry outside the function's range; these H-bonds are not retained). The
 curation report has a "Hydrogen-bond energy filter" section with the counts.
-
-Checks: `tests/test_mayo_energy.py` (ChimeraX Python, mock atoms) and
-`tests/chimerax_mayo_integration.py` (real ChimeraX run on 1HVR).
-
-Disulfide checks: `tests/test_disulfides.py` (ChimeraX Python) and
-`tests/chimerax_disulfide_integration.py` (real ChimeraX run; with `1LYZ` it
-checks lysozyme's four disulfides).
 
 ## Citations
 
