@@ -88,7 +88,8 @@ to generate them; there are no new prompts or options.
 ```text
 PDB mmCIF -> inspect -> select model/chains/components/solvent handling -> remove
 unselected material -> optionally delete all solvent -> add hydrogens -> create
-ChimeraX H-bond pseudobonds -> export and report
+ChimeraX H-bond pseudobonds -> keep only H-bonds with Mayo energy < -1.0 kcal/mol
+-> export and report
 ```
 
 ## ChimeraX commands
@@ -136,7 +137,48 @@ donor--acceptor pair to `*_hydrogen_bonds.csv`.
 
 For each pair, the export records the donor, acceptor, and associated donor
 hydrogen; the donor--acceptor and hydrogen--acceptor distances; and the
-donor--hydrogen--acceptor angle. 
+donor--hydrogen--acceptor angle.
+
+### H-bond energy filter (Mayo)
+
+Every H-bond ChimeraX finds is scored with the Mayo hydrogen-bond energy
+(Dahiyat, Gordon & Mayo 1997), implemented as in KGS (`kgs_prepare.py`), the
+form used by Kinematic Flexibility Analysis:
+
+```text
+E = D0 [5 (R0/R)^12 - 6 (R0/R)^10] F        D0 = 8.0 kcal/mol, R0 = 2.8 A
+R = donor-acceptor distance
+
+sp3 donor, sp3 acceptor:  F = cos^2(theta) cos^2(psi - 109.5)
+sp3 donor, sp2 acceptor:  F = cos^2(theta) cos^2(psi)
+sp2 donor, sp3 acceptor:  F = cos^4(theta)
+sp2 donor, sp2 acceptor:  F = cos^2(theta) cos^2(max(phi, psi))
+```
+
+theta is the D-H...A angle, psi the H...A-base angle (base = the first heavy
+atom bonded to the acceptor), and phi the angle between the normals of the
+donor and acceptor-base sp2 planes (its supplement if under 90 degrees). sp2/sp3
+comes from ChimeraX's IDATM atom types, with the same table as KGS. As in KGS,
+the energy is undefined outside 2.5 <= R <= 3.9 A, for D-H...A < 90 degrees, and
+for an sp3 donor to sp2 acceptor with H...A-base < 90 degrees.
+
+**Only H-bonds with energy below -1.0 kcal/mol are retained.** That is the
+default cutoff in KGS and the value used in Kinematic Flexibility Analysis.
+KINARI also uses the Mayo function but leaves the cutoff to the user. To change
+it, edit `MAYO_ENERGY_CUTOFF_KCAL` in `chimerax_pipeline_worker.py`. The
+pseudobonds of other H-bonds are deleted before the session is saved, so the
+`.cxs` session shows only retained H-bonds. Atoms, covalent bonds, and residues
+are checked to be unchanged.
+
+`*_hydrogen_bonds.csv` still lists every H-bond ChimeraX found, with
+`mayo_energy_kcal_mol`, `retained`, `donor_hybridization`,
+`acceptor_hybridization`, `acceptor_base_atom`, and `energy_note` (why an
+energy could not be computed: no explicit hydrogen, unsupported atom type, or
+geometry outside the function's range; these H-bonds are not retained). The
+curation report has a "Hydrogen-bond energy filter" section with the counts.
+
+Checks: `tests/test_mayo_energy.py` (ChimeraX Python, mock atoms) and
+`tests/chimerax_mayo_integration.py` (real ChimeraX run on 1HVR).
 
 ## Citations
 
@@ -144,3 +186,10 @@ donor--hydrogen--acceptor angle.
   building and analysis. *Protein Science*. 2023;32(11):e4792.
 - Berman HM, Westbrook J, Feng Z, et al. The Protein Data Bank. *Nucleic Acids
   Research*. 2000;28:235-242. https://doi.org/10.1093/nar/28.1.235
+- Dahiyat BI, Gordon DB, Mayo SL. Automated design of the surface positions of
+  protein helices. *Protein Science*. 1997;6:1333-1337.
+- Kinematic Flexibility Analysis: Hydrogen Bonding Patterns Impart a Spatial
+  Hierarchy of Protein Motion. arXiv:1802.08683 (Mayo potential with a
+  -1 kcal/mol cutoff).
+- KGS (Kino-Geometric Sampling), https://github.com/ExcitedStates/KGS: Mayo
+  energy implementation and -1.0 kcal/mol default in `scripts/kgs_prepare.py`.

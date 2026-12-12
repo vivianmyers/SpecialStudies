@@ -97,6 +97,12 @@ HYDROGEN_COLUMNS = [
     "same_chain",
     "involves_water",
     "criteria",
+    "donor_hybridization",
+    "acceptor_hybridization",
+    "acceptor_base_atom",
+    "mayo_energy_kcal_mol",
+    "retained",
+    "energy_note",
 ]
 
 
@@ -365,69 +371,268 @@ def export_covalent_bonds(structures, output_path: Path, definitions) -> tuple[i
     return len(rows), sum(row["bond_order"] == "unknown" for row in rows)
 
 
-def export_hydrogen_bonds(
+# ---------------------------------------------------------------------------
+# Hydrogen bonds: Mayo energy filter
+#
+# Energy function from Dahiyat, Gordon & Mayo (1997) Protein Sci 6:1333-1337,
+# implemented as in KGS's kgs_prepare.py (ExcitedStates/KGS), including its
+# geometric limits, acceptor-base choice, plane normals, and default cutoff.
+# ---------------------------------------------------------------------------
+
+MAYO_D0_KCAL = 8.0  # well depth, kcal/mol
+MAYO_R0_A = 2.8  # equilibrium donor-acceptor distance, Angstrom
+MAYO_PSI0 = np.radians(109.5)  # ideal H-A-base angle for sp3 acceptors
+# H-bonds with energy below this are retained (KGS / Kinematic Flexibility
+# Analysis default; KINARI leaves the cutoff to the user).
+MAYO_ENERGY_CUTOFF_KCAL = -1.0
+
+# Hybridization from ChimeraX IDATM atom types (same table as KGS).
+SP3_IDATM = {"C3", "N3+", "N3", "O3", "S3+", "S3", "P3+"}
+SP2_IDATM = {"C2", "Car", "Cac", "N2+", "N2", "Npl", "Ng+", "Ntr", "O2", "O3-", "O2-", "S2"}
+
+
+def hybridization(atom) -> int | None:
+    """3 for sp3, 2 for sp2, None for anything else (e.g. sp1 or unknown)."""
+    idatm = getattr(atom, "idatm_type", "")
+    if idatm in SP3_IDATM:
+        return 3
+    if idatm in SP2_IDATM:
+        return 2
+    return None
+
+
+def _ordered_neighbors(atom) -> list:
+    """Covalent neighbors in file order (heavy atoms first), for determinism."""
+    return sorted(
+        atom.neighbors, key=lambda a: (a.element.number == 1, a.serial_number)
+    )
+
+
+def acceptor_base(acceptor):
+    """The atom covalently bonded to the acceptor (first heavy-atom neighbor)."""
+    neighbors = _ordered_neighbors(acceptor)
+    return neighbors[0] if neighbors else None
+
+
+def _xyz(atom) -> np.ndarray:
+    return np.asarray(atom.scene_coord, dtype=float)
+
+
+def _angle(a, b, c) -> float:
+    """Angle a-b-c in radians."""
+    u, v = _xyz(a) - _xyz(b), _xyz(c) - _xyz(b)
+    cosine = np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v))
+    return float(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
+def _unit(vector: np.ndarray) -> np.ndarray:
+    return vector / np.linalg.norm(vector)
+
+
+def _sp2_plane_normal(center, fallback_a=None, fallback_b=None) -> np.ndarray | None:
+    """Normal of the plane of an sp2 center's covalent neighbors (KGS rule)."""
+    neighbors = [_xyz(a) for a in _ordered_neighbors(center)]
+    if len(neighbors) >= 3:
+        return _unit(np.cross(neighbors[1] - neighbors[0], neighbors[2] - neighbors[0]))
+    if len(neighbors) >= 2:
+        origin = _xyz(center)
+        return _unit(np.cross(neighbors[1] - origin, neighbors[0] - origin))
+    if fallback_a is not None:
+        origin = _xyz(fallback_a)
+        return _unit(np.cross(_xyz(center) - origin, _xyz(fallback_b) - origin))
+    return None
+
+
+def mayo_energy(donor, hydrogen, acceptor) -> tuple[float | None, str]:
+    """Mayo H-bond energy in kcal/mol, or ``(None, reason)`` if undefined.
+
+    E = D0 [5 (R0/R)^12 - 6 (R0/R)^10] F, with R the donor-acceptor distance
+    and F the hybridization-dependent angular term:
+      sp3 donor, sp3 acceptor: cos^2(theta) cos^2(psi - 109.5)
+      sp3 donor, sp2 acceptor: cos^2(theta) cos^2(psi)
+      sp2 donor, sp3 acceptor: cos^4(theta)
+      sp2 donor, sp2 acceptor: cos^2(theta) cos^2(max(phi, psi))
+    theta = D-H-A angle, psi = H-A-base angle, phi = angle between the
+    normals of the donor and acceptor-base sp2 planes (supplement if < 90).
+    """
+    if hydrogen is None:
+        return None, "no explicit donor hydrogen"
+    base = acceptor_base(acceptor)
+    if base is None:
+        return None, "acceptor has no bonded base atom"
+    donor_sp, acceptor_sp = hybridization(donor), hybridization(acceptor)
+    if donor_sp is None or acceptor_sp is None:
+        return None, (
+            f"unsupported hybridization (donor {getattr(donor, 'idatm_type', '?')}, "
+            f"acceptor {getattr(acceptor, 'idatm_type', '?')})"
+        )
+
+    r = float(np.linalg.norm(_xyz(donor) - _xyz(acceptor)))
+    theta = _angle(donor, hydrogen, acceptor)
+    psi = _angle(hydrogen, acceptor, base)
+    # Geometric limits of the function (as in KGS).
+    if r < 2.5 or r > 3.9:
+        return None, f"outside Mayo geometry (D..A {r:.2f} A not in 2.5-3.9)"
+    if theta < np.pi / 2:
+        return None, "outside Mayo geometry (D-H..A angle < 90 deg)"
+    if donor_sp == 3 and acceptor_sp == 3 and psi - MAYO_PSI0 > np.pi / 2:
+        return None, "outside Mayo geometry (H..A-base angle)"
+    if donor_sp == 3 and acceptor_sp == 2 and psi < np.pi / 2:
+        return None, "outside Mayo geometry (H..A-base angle < 90 deg)"
+
+    ratio = MAYO_R0_A / r
+    distance_term = MAYO_D0_KCAL * (5 * ratio**12 - 6 * ratio**10)
+    cos2_theta = np.cos(theta) ** 2
+    if donor_sp == 3 and acceptor_sp == 3:
+        angular = cos2_theta * np.cos(psi - MAYO_PSI0) ** 2
+    elif donor_sp == 3 and acceptor_sp == 2:
+        angular = cos2_theta * np.cos(psi) ** 2
+    elif donor_sp == 2 and acceptor_sp == 3:
+        angular = cos2_theta**2
+    else:
+        donor_normal = _sp2_plane_normal(donor)
+        base_normal = _sp2_plane_normal(base, acceptor, hydrogen)
+        if donor_normal is None:
+            return None, "sp2 donor plane undefined (fewer than 2 neighbors)"
+        phi = float(np.arccos(np.clip(np.dot(donor_normal, base_normal), -1.0, 1.0)))
+        if phi < np.pi / 2:
+            phi = np.pi - phi
+        angular = cos2_theta * np.cos(max(phi, psi)) ** 2
+    return float(distance_term * angular), ""
+
+
+def _pair_key(structure, atom1, atom2) -> tuple[str, str]:
+    return tuple(sorted((stable_atom_id(structure, atom1), stable_atom_id(structure, atom2))))
+
+
+def hbond_pseudobond_index(structure) -> dict[tuple[str, str], list]:
+    """ChimeraX H-bond pseudobonds keyed by their (unordered) endpoint atom IDs."""
+    group = structure.pseudobond_group("hydrogen bonds", create_type=None)
+    index: dict[tuple[str, str], list] = {}
+    if group is not None:
+        for pseudobond in group.pseudobonds:
+            index.setdefault(_pair_key(structure, *pseudobond.atoms), []).append(pseudobond)
+    return index
+
+
+def pseudobond_hydrogen(structure, donor, acceptor, index):
+    """The donor hydrogen ChimeraX drew the pseudobond from, else the nearest one."""
+    for neighbor in _ordered_neighbors(donor):
+        if neighbor.element.number == 1 and _pair_key(structure, neighbor, acceptor) in index:
+            return neighbor
+    return donor_hydrogen(donor, acceptor)
+
+
+def structure_counts(structure) -> dict[str, int]:
+    return {
+        "atoms": len(structure.atoms),
+        "covalent_bonds": len(structure.bonds),
+        "residues": len(structure.residues),
+    }
+
+
+def filter_hbonds_by_mayo_energy(
     session,
-    structures,
-    output_path: Path,
+    structure,
     *,
     relaxed_criteria: bool,
     include_intraresidue: bool,
-) -> tuple[int, int]:
+    cutoff: float = MAYO_ENERGY_CUTOFF_KCAL,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Score every ChimeraX H-bond with the Mayo energy and delete the
+    pseudobonds of those not below ``cutoff``.
+
+    Only pseudobonds are deleted; atoms, covalent bonds, and residues are
+    checked to be unchanged. Returns ``(rows for the CSV, summary counts)``.
+    """
     distance_slop = rec_dist_slop if relaxed_criteria else 0.0
     angle_slop = rec_angle_slop if relaxed_criteria else 0.0
+    pairs = find_hbonds(
+        session,
+        [structure],
+        inter_model=False,
+        intra_model=True,
+        inter_submodel=False,
+        dist_slop=distance_slop,
+        angle_slop=angle_slop,
+        status=True,
+    )
+    if not include_intraresidue:
+        pairs = [(d, a) for d, a in pairs if d.residue is not a.residue]
+
+    index = hbond_pseudobond_index(structure)
     rows: list[dict[str, object]] = []
+    retained_keys: set = set()
+    candidate_keys: set = set()
+    for donor, acceptor in pairs:
+        hydrogen = pseudobond_hydrogen(structure, donor, acceptor, index)
+        energy, note = mayo_energy(donor, hydrogen, acceptor)
+        retained = energy is not None and energy < cutoff
+        key = None
+        for end in (hydrogen, donor):
+            if end is not None and _pair_key(structure, end, acceptor) in index:
+                key = _pair_key(structure, end, acceptor)
+                break
+        if key is not None:
+            candidate_keys.add(key)
+            if retained:
+                retained_keys.add(key)
 
-    for structure in structures:
-        pairs = find_hbonds(
-            session,
-            [structure],
-            inter_model=False,
-            intra_model=True,
-            inter_submodel=False,
-            dist_slop=distance_slop,
-            angle_slop=angle_slop,
-            status=True,
+        da_distance = distance(donor.scene_coord, acceptor.scene_coord)
+        ha_distance = (
+            distance(hydrogen.scene_coord, acceptor.scene_coord)
+            if hydrogen is not None
+            else None
         )
-        if not include_intraresidue:
-            pairs = [
-                (donor, acceptor)
-                for donor, acceptor in pairs
-                if donor.residue is not acceptor.residue
-            ]
+        angle = dha_angle(donor, hydrogen, acceptor)
+        base = acceptor_base(acceptor)
+        donor_sp, acceptor_sp = hybridization(donor), hybridization(acceptor)
+        row: dict[str, object] = {"model": model_label(structure)}
+        row.update(atom_fields("donor", donor))
+        row.update(atom_fields("hydrogen", hydrogen))
+        row.update(atom_fields("acceptor", acceptor))
+        row.update(
+            {
+                "donor_acceptor_distance_A": f"{da_distance:.4f}",
+                "hydrogen_acceptor_distance_A": (
+                    f"{ha_distance:.4f}" if ha_distance is not None else ""
+                ),
+                "donor_hydrogen_acceptor_angle_deg": (
+                    f"{angle:.2f}" if angle is not None else ""
+                ),
+                "same_residue": donor.residue is acceptor.residue,
+                "same_chain": donor.residue.chain_id == acceptor.residue.chain_id,
+                "involves_water": (
+                    donor.residue.name in WATER_NAMES
+                    or acceptor.residue.name in WATER_NAMES
+                ),
+                "criteria": "relaxed" if relaxed_criteria else "strict",
+                "donor_hybridization": f"sp{donor_sp}" if donor_sp else "",
+                "acceptor_hybridization": f"sp{acceptor_sp}" if acceptor_sp else "",
+                "acceptor_base_atom": base.name if base is not None else "",
+                "mayo_energy_kcal_mol": f"{energy:.4f}" if energy is not None else "",
+                "retained": retained,
+                "energy_note": note,
+            }
+        )
+        rows.append(row)
 
-        for donor, acceptor in pairs:
-            hydrogen = donor_hydrogen(donor, acceptor)
-            da_distance = distance(donor.scene_coord, acceptor.scene_coord)
-            ha_distance = (
-                distance(hydrogen.scene_coord, acceptor.scene_coord)
-                if hydrogen is not None
-                else None
-            )
-            angle = dha_angle(donor, hydrogen, acceptor)
-
-            row: dict[str, object] = {"model": model_label(structure)}
-            row.update(atom_fields("donor", donor))
-            row.update(atom_fields("hydrogen", hydrogen))
-            row.update(atom_fields("acceptor", acceptor))
-            row.update(
-                {
-                    "donor_acceptor_distance_A": f"{da_distance:.4f}",
-                    "hydrogen_acceptor_distance_A": (
-                        f"{ha_distance:.4f}" if ha_distance is not None else ""
-                    ),
-                    "donor_hydrogen_acceptor_angle_deg": (
-                        f"{angle:.2f}" if angle is not None else ""
-                    ),
-                    "same_residue": donor.residue is acceptor.residue,
-                    "same_chain": donor.residue.chain_id == acceptor.residue.chain_id,
-                    "involves_water": (
-                        donor.residue.name in WATER_NAMES
-                        or acceptor.residue.name in WATER_NAMES
-                    ),
-                    "criteria": "relaxed" if relaxed_criteria else "strict",
-                }
-            )
-            rows.append(row)
+    # A pseudobond is deleted only if no candidate using it is retained.
+    to_delete = [pb for key in sorted(candidate_keys - retained_keys) for pb in index[key]]
+    group = structure.pseudobond_group("hydrogen bonds", create_type=None)
+    pseudobonds_before = len(group.pseudobonds) if group is not None else 0
+    before = structure_counts(structure)
+    for pseudobond in to_delete:
+        # PseudobondGroup has delete_pseudobond (singular) in ChimeraX 1.12.
+        group.delete_pseudobond(pseudobond)
+    after = structure_counts(structure)
+    pseudobonds_after = len(group.pseudobonds) if group is not None else 0
+    if before != after:
+        raise RuntimeError(
+            f"Removing H-bond pseudobonds changed the structure: {before} -> {after}"
+        )
+    if pseudobonds_before - pseudobonds_after != len(to_delete):
+        raise RuntimeError("Unexpected change in the H-bond pseudobond count.")
 
     rows.sort(
         key=lambda row: (
@@ -440,14 +645,29 @@ def export_hydrogen_bonds(
             str(row["acceptor_atom_name"]),
         )
     )
+    summary = {
+        "cutoff_kcal_mol": cutoff,
+        "candidates": len(rows),
+        "retained": sum(bool(row["retained"]) for row in rows),
+        "excluded_by_energy": sum(
+            bool(row["mayo_energy_kcal_mol"]) and not row["retained"] for row in rows
+        ),
+        "energy_not_computed": sum(not row["mayo_energy_kcal_mol"] for row in rows),
+        "pseudobonds_before": pseudobonds_before,
+        "pseudobonds_removed": len(to_delete),
+        "pseudobonds_after": pseudobonds_after,
+        "pseudobonds_without_candidate": len(set(index) - candidate_keys),
+    }
+    return rows, summary
+
+
+def export_hydrogen_bonds(rows, output_path: Path) -> None:
+    """Write every H-bond candidate, retained or not, with its Mayo energy."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="", encoding="utf-8") as output_file:
         writer = csv.DictWriter(output_file, fieldnames=HYDROGEN_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
-
-    without_explicit_hydrogen = sum(not row["hydrogen_atom_name"] for row in rows)
-    return len(rows), without_explicit_hydrogen
 
 
 def chain_class(polymer_types: set[int]) -> str:
@@ -650,6 +870,26 @@ def format_curation_report(report: dict[str, object]) -> str:
     for name, value in report["counts"].items():
         lines.append(f"- {name.replace('_', ' ').capitalize()}: {value}")
 
+    energy_filter = report.get("hbond_energy_filter")
+    if energy_filter:
+        lines.extend(
+            [
+                "",
+                "Hydrogen-bond energy filter",
+                "---------------------------",
+                "- Function: Mayo (Dahiyat, Gordon & Mayo 1997), as implemented in KGS",
+                f"- Rule: retain if energy < {energy_filter['cutoff_kcal_mol']} kcal/mol",
+                f"- Candidates: {energy_filter['candidates']}",
+                f"- Retained: {energy_filter['retained']}",
+                f"- Excluded by energy: {energy_filter['excluded_by_energy']}",
+                f"- Excluded, energy not computed: {energy_filter['energy_not_computed']}",
+                "- ChimeraX H-bond pseudobonds: "
+                f"{energy_filter['pseudobonds_before']} found, "
+                f"{energy_filter['pseudobonds_removed']} removed, "
+                f"{energy_filter['pseudobonds_after']} in saved session",
+            ]
+        )
+
     lines.extend(["", "Output files", "------------"])
     for name, value in report["outputs"].items():
         lines.append(f"- {name.replace('_', ' ').capitalize()}: {value}")
@@ -755,9 +995,13 @@ def main(session) -> None:
         f"interSubmodel false relax {relax_value} "
         f"intraRes {intraresidue_value} makePseudobonds true",
     )
-    hbond_group = structure.pseudobond_group("hydrogen bonds", create_type=None)
-    hbond_pseudobond_count = (
-        len(hbond_group.pseudobonds) if hbond_group is not None else 0
+    # Keep only H-bonds whose Mayo energy is below the cutoff; this deletes
+    # the other pseudobonds before the session is saved.
+    hbond_rows, energy_filter = filter_hbonds_by_mayo_energy(
+        session,
+        structure,
+        relaxed_criteria=bool(job["relaxed_hbonds"]),
+        include_intraresidue=bool(job["include_intraresidue"]),
     )
 
     run(session, f"hide #{model_label(structure)} cartoons")
@@ -773,13 +1017,9 @@ def main(session) -> None:
     covalent_count, unknown_orders = export_covalent_bonds(
         selected_structures, covalent_output, definitions
     )
-    hydrogen_count, without_hydrogen = export_hydrogen_bonds(
-        session,
-        selected_structures,
-        hydrogen_output,
-        relaxed_criteria=bool(job["relaxed_hbonds"]),
-        include_intraresidue=bool(job["include_intraresidue"]),
-    )
+    export_hydrogen_bonds(hbond_rows, hydrogen_output)
+    hydrogen_count = len(hbond_rows)
+    without_hydrogen = sum(not row["hydrogen_atom_name"] for row in hbond_rows)
 
     inspection = job.get("inspection", {})
     inspected_models = inspection.get("models", [])
@@ -793,6 +1033,20 @@ def main(session) -> None:
             f"{unknown_orders} covalent bond(s) have unknown bond order. "
             "Annotations use input component templates and a single-bond rule for "
             "hydrogens; inter-residue bonds and unmatched heavy-atom bonds remain unknown."
+        )
+        model_warnings = [*model_warnings, warning]
+        session.logger.warning(warning)
+    if energy_filter["energy_not_computed"]:
+        warning = (
+            f"{energy_filter['energy_not_computed']} H-bond(s) have no Mayo energy "
+            "(see energy_note in the H-bond CSV) and were not retained."
+        )
+        model_warnings = [*model_warnings, warning]
+        session.logger.warning(warning)
+    if energy_filter["pseudobonds_without_candidate"]:
+        warning = (
+            f"{energy_filter['pseudobonds_without_candidate']} ChimeraX H-bond "
+            "pseudobond(s) had no matching candidate and were left unfiltered."
         )
         model_warnings = [*model_warnings, warning]
         session.logger.warning(warning)
@@ -812,6 +1066,7 @@ def main(session) -> None:
         "include_intraresidue_hbonds": bool(job["include_intraresidue"]),
         "warnings": model_warnings,
         "removed": removed,
+        "hbond_energy_filter": energy_filter,
         "counts": {
             "input_atoms": before_atoms,
             "input_residues": before_residues,
@@ -820,7 +1075,8 @@ def main(session) -> None:
             "exported_covalent_bonds": covalent_count,
             "covalent_bonds_with_unknown_order": unknown_orders,
             "exported_hydrogen_bonds": hydrogen_count,
-            "chimerax_hbond_pseudobonds": hbond_pseudobond_count,
+            "retained_hydrogen_bonds": energy_filter["retained"],
+            "chimerax_hbond_pseudobonds": energy_filter["pseudobonds_after"],
             "hydrogen_bonds_without_explicit_hydrogen": without_hydrogen,
         },
         "outputs": job.get(
@@ -840,8 +1096,9 @@ def main(session) -> None:
     session.logger.info(
         f"Pipeline complete for {input_path}: {atom_count} atoms, "
         f"{covalent_count} covalent bonds, "
-        f"{hydrogen_count} hydrogen bonds, {without_hydrogen} hydrogen bonds "
-        "without an explicit donor hydrogen."
+        f"{hydrogen_count} hydrogen bonds ({energy_filter['retained']} retained "
+        f"by Mayo energy < {energy_filter['cutoff_kcal_mol']} kcal/mol), "
+        f"{without_hydrogen} without an explicit donor hydrogen."
     )
 
 
