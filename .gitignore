@@ -1,6 +1,7 @@
 covalent_bonds.csv
 cif/
 csv/
+tests/
 results/
 pipeline_output/
 .DS_Store
