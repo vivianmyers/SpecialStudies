@@ -64,7 +64,10 @@ pseudobonds. Missing residues or atoms are reported but are not repaired.
 - `bond_id`: the two stable atom identifiers, sorted so endpoint order does not matter.
 - `bond_order`: `single`, `double`, `triple`, `aromatic`, `delocalized`, or `unknown`.
 - `is_aromatic`: `yes`, `no`, or `unknown`, recorded separately from bond order.
-- `annotation_source`: `input_chem_comp_bond`, `hydrogen_single_bond_rule`, or `unknown`.
+- `annotation_source`: `input_chem_comp_bond`, `hydrogen_single_bond_rule`,
+  `disulfide_single_bond_rule`, or `unknown`.
+- `is_disulfide`: `yes` or `no`.
+- `disulfide_in_input`: `yes`, `no`, or blank (not a disulfide).
 
 For atoms in the same residue, the worker matches the residue name and atom names
 to the original input's `_chem_comp_bond` table using ChimeraX's built-in CIF
@@ -78,6 +81,18 @@ unsupported orders remain `unknown`. Inter-residue bonds, including peptide link
 also remain `unknown` in this version; link definitions are not interpreted yet.
 The terminal and curation report warn when orders are unknown. Files without a
 `_chem_comp_bond` table still export, with unknown heavy-atom bond orders.
+
+**Disulfides.** `is_disulfide` is `yes` for a covalent bond between two sulfur
+atoms in different residues (normally Cys SG--SG). Such bonds get
+`bond_order` `single`, `is_aromatic` `no`, and `annotation_source`
+`disulfide_single_bond_rule`. `disulfide_in_input` cross-checks each one
+against the disulfide (`disulf`) records in the original input's `_struct_conn`
+table: `yes` if deposited, `no` if the S--S bond exists in the model but is not
+listed; it is blank for other bonds. The curation report lists every disulfide
+pair and warns about S--S bonds not in the input and about deposited
+disulfides whose atoms are both present but unbonded. Disulfides to a
+crystallographic symmetry mate are counted in the report but cannot appear in
+the model.
 
 Annotations are stored in the CSV only. They do not change atoms, connectivity,
 the saved mmCIF, or the ChimeraX session's bond display. Run the pipeline as usual
@@ -179,6 +194,10 @@ curation report has a "Hydrogen-bond energy filter" section with the counts.
 
 Checks: `tests/test_mayo_energy.py` (ChimeraX Python, mock atoms) and
 `tests/chimerax_mayo_integration.py` (real ChimeraX run on 1HVR).
+
+Disulfide checks: `tests/test_disulfides.py` (ChimeraX Python) and
+`tests/chimerax_disulfide_integration.py` (real ChimeraX run; with `1LYZ` it
+checks lysozyme's four disulfides).
 
 ## Citations
 

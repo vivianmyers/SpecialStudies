@@ -65,6 +65,8 @@ COVALENT_COLUMNS = [
     "bond_order",
     "is_aromatic",
     "annotation_source",
+    "is_disulfide",
+    "disulfide_in_input",
 ]
 
 HYDROGEN_COLUMNS = [
@@ -326,7 +328,104 @@ def covalent_annotation(atom1, atom2, definitions) -> dict[str, str]:
     }
 
 
-def export_covalent_bonds(structures, output_path: Path, definitions) -> tuple[int, int]:
+def _cif_value(value) -> str:
+    """mmCIF '?' and '.' mean missing."""
+    value = str(value).strip()
+    return "" if value in {"?", "."} else value
+
+
+def read_disulfide_records(input_path: Path) -> tuple[set[frozenset], int]:
+    """Disulfides deposited in the input's _struct_conn table.
+
+    Returns ``(pairs, symmetry_records)``: each pair is a frozenset of two
+    atom keys (auth chain, auth residue number, insertion code, atom name).
+    Disulfides to a symmetry mate are counted but not returned, because their
+    partner atom is not in the model.
+    """
+    if input_path.suffix.lower() == ".gz":
+        with tempfile.TemporaryDirectory(prefix="disulfides_") as directory:
+            unpacked = Path(directory) / "input.cif"
+            with gzip.open(input_path, "rb") as source, unpacked.open("wb") as target:
+                shutil.copyfileobj(source, target)
+            return read_disulfide_records(unpacked)
+
+    pairs: set[frozenset] = set()
+    symmetry_records = 0
+    for table in get_cif_tables(str(input_path), ["struct_conn"]):
+        if not table:
+            continue
+        for row in table.fields(
+            [
+                "conn_type_id",
+                "ptnr1_auth_asym_id", "ptnr1_auth_seq_id", "pdbx_ptnr1_PDB_ins_code",
+                "ptnr1_label_atom_id", "ptnr1_symmetry",
+                "ptnr2_auth_asym_id", "ptnr2_auth_seq_id", "pdbx_ptnr2_PDB_ins_code",
+                "ptnr2_label_atom_id", "ptnr2_symmetry",
+            ],
+            allow_missing_fields=True,
+        ):
+            if row[0].lower() != "disulf":
+                continue
+            if any(_cif_value(sym) not in {"", "1_555"} for sym in (row[5], row[10])):
+                symmetry_records += 1
+                continue
+            pairs.add(frozenset((
+                tuple(_cif_value(v) for v in row[1:5]),
+                tuple(_cif_value(v) for v in row[6:10]),
+            )))
+    return pairs, symmetry_records
+
+
+def disulfide_atom_key(atom) -> tuple[str, str, str, str]:
+    residue = atom.residue
+    return (
+        str(residue.chain_id).strip(),
+        str(residue.number),
+        str(getattr(residue, "insertion_code", "")).strip(),
+        atom.name,
+    )
+
+
+def is_disulfide(atom1, atom2) -> bool:
+    """A covalent bond between two sulfur atoms in different residues."""
+    return (
+        atom1.element.number == 16
+        and atom2.element.number == 16
+        and atom1.residue is not atom2.residue
+    )
+
+
+def disulfide_summary(structure, records: set[frozenset]) -> dict[str, object]:
+    """Disulfide bonds in the model, checked against the input's records."""
+    bonded = [bond.atoms for bond in structure.bonds if is_disulfide(*bond.atoms)]
+    bonded_keys = {frozenset(map(disulfide_atom_key, pair)) for pair in bonded}
+    present = {disulfide_atom_key(atom) for atom in structure.atoms}
+    def position(atom):
+        return (display_chain_id(atom.residue.chain_id),
+                residue_sort_value(atom.residue.number), disulfide_atom_key(atom))
+
+    def label(atom):
+        residue = atom.residue
+        insertion = str(getattr(residue, "insertion_code", "")).strip()
+        return (f"{display_chain_id(residue.chain_id)}:{residue.name}"
+                f"{residue.number}{insertion}:{atom.name}")
+
+    ordered = sorted((sorted(pair, key=position) for pair in bonded),
+                     key=lambda pair: [position(atom) for atom in pair])
+    return {
+        "bonds": [" -- ".join(label(atom) for atom in pair) for pair in ordered],
+        "in_input": len(bonded_keys & records),
+        "not_in_input": len(bonded_keys - records),
+        # Deposited disulfides whose two atoms are both in the model but unbonded.
+        "input_not_bonded": len([
+            pair for pair in records - bonded_keys if all(key in present for key in pair)
+        ]),
+    }
+
+
+def export_covalent_bonds(
+    structures, output_path: Path, definitions, disulfides: set[frozenset] | None = None
+) -> tuple[int, int]:
     rows: list[dict[str, object]] = []
     for structure in structures:
         for bond in structure.bonds:
@@ -341,6 +440,19 @@ def export_covalent_bonds(structures, output_path: Path, definitions) -> tuple[i
             row.update(covalent_atom_fields("atom1", atom1))
             row.update(covalent_atom_fields("atom2", atom2))
             row.update(covalent_annotation(atom1, atom2, definitions))
+            disulfide = is_disulfide(atom1, atom2)
+            row["is_disulfide"] = "yes" if disulfide else "no"
+            row["disulfide_in_input"] = ""
+            if disulfide:
+                if disulfides is not None:
+                    key = frozenset((disulfide_atom_key(atom1), disulfide_atom_key(atom2)))
+                    row["disulfide_in_input"] = "yes" if key in disulfides else "no"
+                if row["bond_order"] == "unknown":
+                    row.update({
+                        "bond_order": "single",
+                        "is_aromatic": "no",
+                        "annotation_source": "disulfide_single_bond_rule",
+                    })
             row.update(
                 {
                     "bond_length_A": f"{length:.4f}",
@@ -870,6 +982,25 @@ def format_curation_report(report: dict[str, object]) -> str:
     for name, value in report["counts"].items():
         lines.append(f"- {name.replace('_', ' ').capitalize()}: {value}")
 
+    disulfides = report.get("disulfides")
+    if disulfides is not None:
+        lines.extend(["", "Disulfide bonds", "---------------"])
+        lines.append(
+            f"- In model: {len(disulfides['bonds'])} "
+            f"({disulfides['in_input']} listed in input _struct_conn, "
+            f"{disulfides['not_in_input']} not listed)"
+        )
+        lines.extend(f"  - {pair}" for pair in disulfides["bonds"])
+        if disulfides["input_not_bonded"]:
+            lines.append(
+                f"- Listed in input but not bonded in model: {disulfides['input_not_bonded']}"
+            )
+        if disulfides["symmetry_records"]:
+            lines.append(
+                f"- Input disulfides to a symmetry mate (not in model): "
+                f"{disulfides['symmetry_records']}"
+            )
+
     energy_filter = report.get("hbond_energy_filter")
     if energy_filter:
         lines.extend(
@@ -1014,9 +1145,12 @@ def main(session) -> None:
     selected_structures = [structure]
     atom_count = export_atoms(selected_structures, atom_output)
     definitions = read_bond_definitions(input_path)
+    disulfide_records, symmetry_disulfides = read_disulfide_records(input_path)
     covalent_count, unknown_orders = export_covalent_bonds(
-        selected_structures, covalent_output, definitions
+        selected_structures, covalent_output, definitions, disulfide_records
     )
+    disulfides = disulfide_summary(structure, disulfide_records)
+    disulfides["symmetry_records"] = symmetry_disulfides
     export_hydrogen_bonds(hbond_rows, hydrogen_output)
     hydrogen_count = len(hbond_rows)
     without_hydrogen = sum(not row["hydrogen_atom_name"] for row in hbond_rows)
@@ -1033,6 +1167,20 @@ def main(session) -> None:
             f"{unknown_orders} covalent bond(s) have unknown bond order. "
             "Annotations use input component templates and a single-bond rule for "
             "hydrogens; inter-residue bonds and unmatched heavy-atom bonds remain unknown."
+        )
+        model_warnings = [*model_warnings, warning]
+        session.logger.warning(warning)
+    if disulfides["input_not_bonded"]:
+        warning = (
+            f"{disulfides['input_not_bonded']} disulfide(s) listed in the input's "
+            "_struct_conn are not bonded in the model."
+        )
+        model_warnings = [*model_warnings, warning]
+        session.logger.warning(warning)
+    if disulfides["not_in_input"]:
+        warning = (
+            f"{disulfides['not_in_input']} S-S bond(s) in the model are not listed as "
+            "disulfides in the input's _struct_conn (disulfide_in_input = no)."
         )
         model_warnings = [*model_warnings, warning]
         session.logger.warning(warning)
@@ -1067,6 +1215,7 @@ def main(session) -> None:
         "warnings": model_warnings,
         "removed": removed,
         "hbond_energy_filter": energy_filter,
+        "disulfides": disulfides,
         "counts": {
             "input_atoms": before_atoms,
             "input_residues": before_residues,
@@ -1074,6 +1223,7 @@ def main(session) -> None:
             "exported_atoms": atom_count,
             "exported_covalent_bonds": covalent_count,
             "covalent_bonds_with_unknown_order": unknown_orders,
+            "disulfide_bonds": len(disulfides["bonds"]),
             "exported_hydrogen_bonds": hydrogen_count,
             "retained_hydrogen_bonds": energy_filter["retained"],
             "chimerax_hbond_pseudobonds": energy_filter["pseudobonds_after"],
