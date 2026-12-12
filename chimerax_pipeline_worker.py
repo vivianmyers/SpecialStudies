@@ -800,7 +800,8 @@ def main(session) -> None:
                  f"intraRes {intra} makePseudobonds true")
     hbond_rows, energy_filter = filter_hbonds_by_mayo_energy(
         session, structure, relaxed_criteria=bool(job["relaxed_hbonds"]),
-        include_intraresidue=bool(job["include_intraresidue"]))
+        include_intraresidue=bool(job["include_intraresidue"]),
+        cutoff=float(job.get("hbond_energy_cutoff", MAYO_ENERGY_CUTOFF_KCAL)))
 
     run(session, f"hide #{model} cartoons")
     run(session, f"show #{model} atoms")

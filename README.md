@@ -26,8 +26,32 @@ retried with the system `curl`, which uses the macOS keychain. Running
 "Install Certificates.command" in your Python folder under Applications fixes
 Python itself.
 
-After the outputs are created, the user may open the
-`.cxs` session in the ChimeraX GUI.
+### Options: the whole curation in one command
+
+Every choice can be given on the command line. Anything left out is asked at the
+terminal as before; without a terminal (a script or batch job), a missing choice
+stops the run with a message naming the option to add.
+
+```bash
+python3 run_pipeline.py 7HVP --chains all --components none --delete-solvent --yes --no-open
+python3 run_pipeline.py cif/1HVR.cif --chains A,B --components none --keep-solvent \
+    --hbond-cutoff -0.6 --overwrite --yes
+```
+
+| Option | Meaning |
+|---|---|
+| `--model N` | Model to curate (default 1; required when the file has several and there is no terminal) |
+| `--chains A,B` or `all` | Polymer chains to keep |
+| `--components ID,ID` or `none` | Non-polymer components to keep, IDs as the inspection lists them (`chain:number:name`) |
+| `--delete-solvent` / `--keep-solvent` | Delete or keep all waters |
+| `--hbond-cutoff KCAL` | Keep H-bonds with Mayo energy below this (default -1.0 kcal/mol) |
+| `--overwrite` | Replace existing output for this structure without asking |
+| `-y`, `--yes` | Skip the final "Continue?" question |
+| `--open` / `--no-open` | Open, or don't, the session in ChimeraX afterwards (default: ask at a terminal, otherwise don't) |
+
+After an interactive run, the pipeline prints the one-line command that repeats
+the same choices without prompts. `python3 run_pipeline.py --help` lists all
+options.
 
 The pipeline uses these fixed defaults:
 

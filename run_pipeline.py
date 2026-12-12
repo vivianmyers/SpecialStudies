@@ -166,7 +166,7 @@ def inspect_structure(input_path: Path, chimerax: Path, worker: Path) -> dict[st
 
 def curate_structure(*, input_path: Path, chimerax: Path, worker: Path,
                      inspection: dict[str, Any], model_number: int, chains: list[str],
-                     components: list[str], delete_solvent: bool,
+                     components: list[str], delete_solvent: bool, hbond_cutoff: float,
                      destinations: dict[str, Path]) -> None:
     """Run the curation job in a temporary folder, then move outputs into place."""
     with tempfile.TemporaryDirectory(prefix="curation_run_") as directory:
@@ -182,6 +182,7 @@ def curate_structure(*, input_path: Path, chimerax: Path, worker: Path,
             **{job_key: str(temporary[key]) for key, (_, job_key, _) in OUTPUTS.items()},
             "relaxed_hbonds": True,
             "include_intraresidue": True,
+            "hbond_energy_cutoff": hbond_cutoff,
             "inspection": inspection,
             "protonation": "ChimeraX addh defaults",
             "final_outputs": {name: str(destinations[key])
@@ -240,13 +241,16 @@ def print_inspection(inspection: dict[str, Any], model: dict[str, Any], model_nu
             print(f"- {warning}")
 
 
-def prompt_value(prompt: str, default: str = "") -> str:
+def prompt_value(prompt: str, default: str = "", option: str = "") -> str:
+    """Ask at the terminal; without one, say which option to pass instead."""
+    if not sys.stdin.isatty():
+        raise ValueError(f"No terminal to ask \"{prompt}\"; pass {option} on the command line.")
     suffix = f" [{default}]" if default else ""
     return input(f"{prompt}{suffix}: ").strip() or default
 
 
-def confirm(prompt: str) -> bool:
-    return prompt_value(prompt, "yes/no").lower() in {"y", "yes"}
+def confirm(prompt: str, option: str) -> bool:
+    return prompt_value(prompt, "yes/no", option).lower() in {"y", "yes"}
 
 
 def csv_values(value: str | None) -> list[str]:
@@ -254,11 +258,12 @@ def csv_values(value: str | None) -> list[str]:
     return list(dict.fromkeys(item.strip() for item in (value or "").split(",") if item.strip()))
 
 
-def choose_model(inspection: dict[str, Any]) -> int:
+def choose_model(inspection: dict[str, Any], requested: int | None) -> int:
     count = len(inspection["models"])
-    if count == 1:
+    if requested is None and count == 1:
         return 1
-    value = prompt_value("Select model", "1")
+    value = str(requested) if requested is not None else prompt_value(
+        "Select model", "1", "--model N")
     if not value.isdigit():
         raise ValueError("Model selection must be a number.")
     if not 1 <= int(value) <= count:
@@ -266,10 +271,13 @@ def choose_model(inspection: dict[str, Any]) -> int:
     return int(value)
 
 
-def choose_contents(model: dict[str, Any]) -> tuple[list[str], list[str], bool]:
-    """Prompt for polymer chains, components to keep, and solvent deletion."""
+def choose_contents(model: dict[str, Any], args) -> tuple[list[str], list[str], bool]:
+    """Polymer chains, components to keep, and solvent deletion: from the
+    command-line options, or prompted for when an option is missing."""
     polymer_chains = [c["chain_id"] for c in model["chains"] if c["polymer_residues"] > 0]
-    chains = csv_values(prompt_value("Select polymer chains", ",".join(polymer_chains)))
+    value = args.chains if args.chains is not None else prompt_value(
+        "Select polymer chains", ",".join(polymer_chains), "--chains")
+    chains = polymer_chains if value.strip().lower() == "all" else csv_values(value)
     if not chains:
         raise ValueError("At least one polymer chain must be selected.")
     available = {c["chain_id"] for c in model["chains"]}
@@ -283,9 +291,10 @@ def choose_contents(model: dict[str, Any]) -> tuple[list[str], list[str], bool]:
                          f"polymer residues: {', '.join(without_polymer)}")
 
     components = []
-    if model["components"]:
-        value = prompt_value("Components to retain (comma-separated IDs, or none)", "none")
-        components = [] if value.lower() == "none" else csv_values(value)
+    if model["components"] or args.components is not None:
+        value = args.components if args.components is not None else prompt_value(
+            "Components to retain (comma-separated IDs, or none)", "none", "--components")
+        components = [] if value.strip().lower() == "none" else csv_values(value)
         unknown = [c for c in components if c not in {item["id"] for item in model["components"]}]
         if unknown:
             raise ValueError("Unknown component ID(s): " + ", ".join(unknown))
@@ -293,10 +302,14 @@ def choose_contents(model: dict[str, Any]) -> tuple[list[str], list[str], bool]:
     delete_solvent = False
     water_count = int(model.get("waters", {}).get("residues", 0))
     if water_count:
-        answer = prompt_value("Delete all solvent molecules?", "yes/no").lower()
-        if answer not in {"y", "yes", "n", "no"}:
-            raise ValueError("Solvent choice must be yes or no.")
-        delete_solvent = answer in {"y", "yes"}
+        if args.delete_solvent is not None:
+            delete_solvent = args.delete_solvent
+        else:
+            answer = prompt_value("Delete all solvent molecules?", "yes/no",
+                                  "--delete-solvent or --keep-solvent").lower()
+            if answer not in {"y", "yes", "n", "no"}:
+                raise ValueError("Solvent choice must be yes or no.")
+            delete_solvent = answer in {"y", "yes"}
         if delete_solvent:
             print("WARNING: ChimeraX will delete every residue classified as solvent "
                   f"({water_count} deposited water residue(s) in this model). ")
@@ -307,19 +320,59 @@ def choose_contents(model: dict[str, Any]) -> tuple[list[str], list[str], bool]:
 # Main
 # ---------------------------------------------------------------------------
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Interactively inspect and curate one PDB mmCIF structure with ChimeraX.")
+        description="Inspect and curate one PDB mmCIF structure with ChimeraX. Every choice "
+                    "can be given as an option; any choice left out is asked at the terminal.",
+        epilog="Example: python3 run_pipeline.py 7HVP --chains all --components none "
+               "--delete-solvent --overwrite --yes --no-open")
     parser.add_argument(
         "input",
         help="A .cif or .mmcif file, or a 4-character PDB ID (e.g. 7HVP) to download from RCSB.")
-    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    parser.add_argument("--model", type=int,
+                        help="Model number to curate (default: 1; asked if the file has several).")
+    parser.add_argument("--chains",
+                        help="Polymer chains to keep, comma-separated (e.g. A,B), or 'all'.")
+    parser.add_argument("--components",
+                        help="Non-polymer components to keep, comma-separated IDs as the "
+                             "inspection lists them (e.g. A:200:XK2), or 'none'.")
+    solvent = parser.add_mutually_exclusive_group()
+    solvent.add_argument("--delete-solvent", dest="delete_solvent", action="store_true",
+                         default=None, help="Delete all solvent (water) molecules.")
+    solvent.add_argument("--keep-solvent", dest="delete_solvent", action="store_false",
+                         help="Keep all solvent molecules.")
+    parser.add_argument("--hbond-cutoff", type=float, default=-1.0, metavar="KCAL",
+                        help="Keep H-bonds with Mayo energy below this, in kcal/mol "
+                             "(default: -1.0).")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Replace existing output for this structure without asking.")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="Start curation without the final 'Continue?' question.")
+    gui = parser.add_mutually_exclusive_group()
+    gui.add_argument("--open", dest="open_session", action="store_true", default=None,
+                     help="Open the curated session in the ChimeraX GUI when done.")
+    gui.add_argument("--no-open", dest="open_session", action="store_false",
+                     help="Do not open the session when done.")
+    return parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+
+def equivalent_command(input_value: str, model_number: int, chains: list[str],
+                       components: list[str], delete_solvent: bool, cutoff: float) -> str:
+    """The one-line command that repeats these choices without prompts."""
+    return shlex.join([
+        "python3", "run_pipeline.py", input_value, "--model", str(model_number),
+        "--chains", ",".join(chains), "--components", ",".join(components) or "none",
+        "--delete-solvent" if delete_solvent else "--keep-solvent",
+        "--hbond-cutoff", str(cutoff), "--yes",
+    ])
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
 
     # A downloaded PDB entry lives here only for this run.
     download_dir = Path(tempfile.mkdtemp(prefix="pdb_download_"))
     try:
-        if not sys.stdin.isatty():
-            raise RuntimeError("This prototype requires an interactive terminal.")
         chimerax = find_chimerax()
         input_path, input_source = resolve_input(args.input, download_dir)
         worker = Path(__file__).with_name("chimerax_pipeline_worker.py").resolve()
@@ -328,15 +381,18 @@ def main(argv: list[str] | None = None) -> int:
         inspection = inspect_structure(input_path, chimerax, worker)
         inspection["input_source"] = input_source
 
-        model_number = choose_model(inspection)
+        model_number = choose_model(inspection, args.model)
         model = inspection["models"][model_number - 1]
         print_inspection(inspection, model, model_number)
-        chains, components, delete_solvent = choose_contents(model)
+        chains, components, delete_solvent = choose_contents(model, args)
         print("\nCuration selection")
         print(f"- Model: {model_number}")
         print(f"- Polymer chains: {', '.join(chains)}")
         print(f"- Non-polymer components: {', '.join(components) or 'none'}")
         print(f"- Solvent: {'delete all' if delete_solvent else 'keep all'}")
+        print(f"- H-bonds kept: Mayo energy < {args.hbond_cutoff} kcal/mol")
+        print("\nSame run without prompts:\n  " + equivalent_command(
+            args.input, model_number, chains, components, delete_solvent, args.hbond_cutoff))
 
         stem = input_stem(input_path)
         destinations = {key: OUTPUT_ROOT.resolve() / stem / f"{stem}{suffix}"
@@ -346,17 +402,17 @@ def main(argv: list[str] | None = None) -> int:
             print("\nExisting output will be replaced:")
             for path in existing:
                 print(f"- {path}")
-            if not confirm("Replace existing output?"):
+            if not args.overwrite and not confirm("Replace existing output?", "--overwrite"):
                 print("Cancelled; no output was changed.")
                 return 0
-        if not confirm("Continue?"):
+        if not args.yes and not confirm("Continue?", "--yes"):
             print("Cancelled; no output was changed.")
             return 0
 
         curate_structure(input_path=input_path, chimerax=chimerax, worker=worker,
                          inspection=inspection, model_number=model_number, chains=chains,
                          components=components, delete_solvent=delete_solvent,
-                         destinations=destinations)
+                         hbond_cutoff=args.hbond_cutoff, destinations=destinations)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -366,7 +422,10 @@ def main(argv: list[str] | None = None) -> int:
     print("\nCreated curated dataset:")
     for path in destinations.values():
         print(f"- {path}")
-    if confirm("Open session in ChimeraX?"):
+    open_session = args.open_session
+    if open_session is None:
+        open_session = sys.stdin.isatty() and confirm("Open session in ChimeraX?", "--open")
+    if open_session:
         try:
             open_chimerax_gui(chimerax, destinations["session"])
         except OSError as error:
