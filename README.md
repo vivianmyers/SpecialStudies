@@ -1,5 +1,6 @@
 # Protein data-curation pipeline
 
+
 ## Requirements
 
 - Python 3.10 +
@@ -8,8 +9,22 @@
 ## Run the pipeline
 
 ```bash
-python3 run_pipeline.py cif/7HVP.cif
+python3 run_pipeline.py cif/7HVP.cif   # a local mmCIF file
+python3 run_pipeline.py 7HVP           # or a PDB ID, downloaded from RCSB
 ```
+
+A 4-character PDB ID is fetched from `https://files.rcsb.org/download/<ID>.cif`
+with Python's standard library (no extra dependency), stored in a temporary
+folder for the run, and deleted when the pipeline exits; nothing is added to
+`cif/`. Outputs go to the same `pipeline_output/<ID>/` folder as a local file
+would, and the curation report records the RCSB source. If a file with that
+name exists in the current folder, the local file is used instead.
+
+If Python cannot verify RCSB's SSL certificate (common with the python.org
+installer on macOS, which ships without CA certificates), the download is
+retried with the system `curl`, which uses the macOS keychain. Running
+"Install Certificates.command" in your Python folder under Applications fixes
+Python itself.
 
 After the outputs are created, the user may open the
 `.cxs` session in the ChimeraX GUI.
@@ -41,6 +56,32 @@ for later analysis.
 The plain-text report records all selections, warnings, removed contents,
 processing choices, and output counts, including the number of ChimeraX H-bond
 pseudobonds. Missing residues or atoms are reported but are not repaired.
+
+### Covalent bond annotations
+
+`*_covalent_bonds.csv` now includes:
+
+- `bond_id`: the two stable atom identifiers, sorted so endpoint order does not matter.
+- `bond_order`: `single`, `double`, `triple`, `aromatic`, `delocalized`, or `unknown`.
+- `is_aromatic`: `yes`, `no`, or `unknown`, recorded separately from bond order.
+- `annotation_source`: `input_chem_comp_bond`, `hydrogen_single_bond_rule`, or `unknown`.
+
+For atoms in the same residue, the worker matches the residue name and atom names
+to the original input's `_chem_comp_bond` table using ChimeraX's built-in CIF
+reader. This adds no dependency or download. Existing bonds involving hydrogen
+default to single if no template entry matches (including newly added hydrogens).
+
+This is template annotation, not bond-order inference from coordinates or a
+recalculation for the selected protonation state. Aromatic templates may contain
+alternating single/double orders with the aromatic flag set on both. Missing or
+unsupported orders remain `unknown`. Inter-residue bonds, including peptide links,
+also remain `unknown` in this version; link definitions are not interpreted yet.
+The terminal and curation report warn when orders are unknown. Files without a
+`_chem_comp_bond` table still export, with unknown heavy-atom bond orders.
+
+Annotations are stored in the CSV only. They do not change atoms, connectivity,
+the saved mmCIF, or the ChimeraX session's bond display. Run the pipeline as usual
+to generate them; there are no new prompts or options.
 
 ## Pipeline order
 

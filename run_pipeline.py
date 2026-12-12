@@ -7,15 +7,21 @@ import json
 import os
 from pathlib import Path
 import shlex
+import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 from typing import Any
+import urllib.error
+import urllib.request
 
 
 SUPPORTED_SUFFIXES = {".cif", ".mmcif"}
 OUTPUT_ROOT = Path("pipeline_output")
+PDB_ID = re.compile(r"[0-9][A-Za-z0-9]{3}")
+RCSB_MMCIF_URL = "https://files.rcsb.org/download/{pdb_id}.cif"
 
 
 def csv_values(value: str | None) -> list[str]:
@@ -31,7 +37,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Interactively inspect and curate one PDB mmCIF structure with ChimeraX."
         )
     )
-    parser.add_argument("input", type=Path, help="A .cif or .mmcif file.")
+    parser.add_argument(
+        "input",
+        help="A .cif or .mmcif file, or a 4-character PDB ID (e.g. 7HVP) to download from RCSB.",
+    )
     return parser.parse_args(sys.argv[1:] if argv is None else argv)
 
 
@@ -51,6 +60,70 @@ def validate_input(path: Path) -> Path:
         allowed = ", ".join(sorted(SUPPORTED_SUFFIXES))
         raise ValueError(f"Unsupported input type for {path}; expected: {allowed}")
     return resolved
+
+
+def download_pdb_entry(pdb_id: str, directory: Path) -> Path:
+    """Download one entry's mmCIF from the RCSB PDB into ``directory``."""
+    pdb_id = pdb_id.upper()
+    url = RCSB_MMCIF_URL.format(pdb_id=pdb_id)
+    destination = directory / f"{pdb_id}.cif"
+    print(f"Downloading {pdb_id} from {url} ...")
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            destination.write_bytes(response.read())
+        return destination
+    except urllib.error.HTTPError as error:
+        status = error.code
+    except urllib.error.URLError as error:
+        if not isinstance(error.reason, ssl.SSLCertVerificationError):
+            raise RuntimeError(
+                f"Could not download {pdb_id} from RCSB ({error.reason}). Check your "
+                "internet connection, or download the .cif yourself and pass its path."
+            ) from error
+        # python.org's macOS Python has no CA certificates until its "Install
+        # Certificates.command" is run. The system curl uses the macOS keychain.
+        status = curl_download(url, destination, pdb_id)
+    if status == 200:
+        return destination
+    if status == 404:
+        raise ValueError(f"PDB entry {pdb_id} was not found at RCSB.")
+    raise RuntimeError(f"RCSB download of {pdb_id} failed: HTTP {status}.")
+
+
+def curl_download(url: str, destination: Path, pdb_id: str) -> int:
+    """Fetch ``url`` with the system curl; return the HTTP status code."""
+    curl = shutil.which("curl")
+    if curl is None:
+        raise RuntimeError(
+            f"Could not download {pdb_id}: Python has no SSL certificates. On macOS, run "
+            "'Install Certificates.command' in your Python folder under Applications."
+        )
+    completed = subprocess.run(
+        [curl, "--silent", "--show-error", "--location", "--max-time", "120",
+         "--output", str(destination), "--write-out", "%{http_code}", url],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"Could not download {pdb_id} from RCSB with curl: {completed.stderr.strip()}"
+        )
+    return int(completed.stdout.strip() or 0)
+
+
+def resolve_input(value: str, download_dir: Path) -> tuple[Path, str]:
+    """Return ``(local mmCIF path, description for the report)``.
+
+    An existing file is used as-is; otherwise a 4-character PDB ID is
+    downloaded from RCSB into ``download_dir`` (deleted after the run).
+    """
+    path = Path(value).expanduser()
+    if path.exists() or not PDB_ID.fullmatch(value):
+        resolved = validate_input(path)
+        return resolved, str(resolved)
+    downloaded = download_pdb_entry(value, download_dir)
+    return downloaded, f"RCSB PDB {value.upper()} ({RCSB_MMCIF_URL.format(pdb_id=value.upper())})"
 
 
 def find_chimerax() -> Path:
@@ -169,7 +242,7 @@ def render_table(headers: list[str], rows: list[list[object]]) -> str:
 
 def print_inspection(inspection: dict[str, Any], model_number: int) -> None:
     model = model_data(inspection, model_number)
-    print(f"\nInput: {inspection['input_path']}")
+    print(f"\nInput: {inspection.get('input_source', inspection['input_path'])}")
     print(
         f"Model {model_number} of {len(inspection['models'])} "
         f"(ChimeraX model #{model['model_id']})"
@@ -365,6 +438,7 @@ def curate_structure(
         job = {
             "action": "curate",
             "input_path": str(input_path),
+            "input_source": inspection.get("input_source", str(input_path)),
             "model_number": model_number,
             "selected_chains": chains,
             "kept_components": components,
@@ -408,15 +482,18 @@ def curate_structure(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # A downloaded PDB entry lives here only for this run.
+    download_dir = Path(tempfile.mkdtemp(prefix="pdb_download_"))
     try:
         if not sys.stdin.isatty():
             raise RuntimeError("This prototype requires an interactive terminal.")
-        input_path = validate_input(args.input)
         chimerax = find_chimerax()
+        input_path, input_source = resolve_input(args.input, download_dir)
         worker = Path(__file__).with_name("chimerax_pipeline_worker.py").resolve()
         if not worker.is_file():
             raise RuntimeError(f"Missing ChimeraX worker script: {worker}")
         inspection = inspect_structure(input_path, chimerax, worker)
+        inspection["input_source"] = input_source
 
         model_number = resolve_model_selection(inspection)
         print_inspection(inspection, model_number)
@@ -470,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     except (FileExistsError, OSError, RuntimeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    finally:
+        shutil.rmtree(download_dir, ignore_errors=True)
 
     print("\nCreated curated dataset:")
     for key in ("structure", "session", "atoms", "covalent", "hydrogen", "report"):

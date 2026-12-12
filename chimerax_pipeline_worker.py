@@ -608,7 +608,7 @@ def format_curation_report(report: dict[str, object]) -> str:
         "Protein curation report",
         "=======================",
         "",
-        f"Input file: {report['input_path']}",
+        f"Input: {report.get('input_source') or report['input_path']}",
         f"Selected model: {report['selected_model']} "
         f"(ChimeraX #{report['selected_model_id']})",
         "Selected chains: " + ", ".join(report["selected_chains"]),
@@ -799,6 +799,7 @@ def main(session) -> None:
     report = {
         "schema_version": 1,
         "input_path": str(input_path),
+        "input_source": job.get("input_source", str(input_path)),
         "selected_model": model_number,
         "selected_model_id": model_label(structure),
         "selected_chains": job["selected_chains"],
