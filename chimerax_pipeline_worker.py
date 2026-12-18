@@ -1,51 +1,5 @@
-"""ChimeraX side of the curation pipeline.
-
-How the two scripts fit together
---------------------------------
-``run_pipeline.py`` runs in your normal Python. It asks for (or reads from
-the command line) what to curate, writes those choices to a JSON "job" file,
-and starts ChimeraX without a window:
-
-    ChimeraX --nogui --exit --script "chimerax_pipeline_worker.py --job job.json"
-
-ChimeraX then runs THIS file, which reads the job and does the structural
-work with ChimeraX's own Python libraries. This file cannot be run with plain
-Python, because it imports ``chimerax``.
-
-A job has an ``action``:
-
-* ``"inspect"``: open the input and write a JSON summary of its models,
-  chains, ligands, waters and warnings (``inspection_output``). The launcher
-  shows this to the user before asking what to keep.
-* ``"curate"``: open the input and do the full curation (see ``curate``):
-
-  1. keep one model, the selected polymer chains and ligands;
-  2. optionally delete all solvent;
-  3. add hydrogens (``addh``);
-  4. find hydrogen bonds (``hbonds``) and keep only those whose Mayo energy
-     is below the cutoff;
-  5. save the cleaned mmCIF and ChimeraX session;
-  6. write the atom, covalent-bond and hydrogen-bond CSV tables;
-  7. write a plain-text curation report.
-
-Keys of a "curate" job (all written by ``run_pipeline.curate_structure``):
-
-  input_path            mmCIF file to open
-  input_source          how the input was obtained, shown in the report
-  model_number          1-based model to keep
-  selected_chains       polymer chain IDs to keep, e.g. ["A", "B"]
-  kept_components       ligand/ion IDs to keep, e.g. ["A:200:XK2"]
-  delete_solvent        true to delete all waters
-  relaxed_hbonds        use ChimeraX's relaxed H-bond criteria
-  include_intraresidue  also find H-bonds inside one residue
-  hbond_energy_cutoff   keep H-bonds with Mayo energy below this (kcal/mol)
-  protonation           description of the protonation step, for the report
-  inspection            the "inspect" result (its warnings go in the report)
-  structure_output, session_output, atom_output, covalent_output,
-  hydrogen_output, report_output
-                        where to write each output file
-  final_outputs         where the launcher will move the outputs (report only)
-"""
+"""Runs inside ChimeraX. Reads the job file written by run_pipeline.py and
+either inspects the structure or curates it."""
 
 from __future__ import annotations
 
@@ -67,7 +21,7 @@ from chimerax.mmcif import get_cif_tables
 
 WATER_NAMES = {"HOH", "WAT", "DOD"}
 
-# Columns of the three CSV tables, in order.
+# Columns of the three CSV tables.
 ATOM_COLUMNS = [
     "atom_id", "stable_atom_id", "model", "serial", "chain", "residue_name",
     "residue_number", "insertion_code", "atom_name", "element", "alt_loc",
@@ -103,9 +57,7 @@ HYDROGEN_COLUMNS = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Small helpers: names and IDs
-# ---------------------------------------------------------------------------
+# names and IDs
 
 def command_path(path: Path) -> str:
     """Quote a file path so it can be used inside a ChimeraX command."""
@@ -134,29 +86,20 @@ def residue_id(residue) -> str:
 
 
 def stable_atom_id(structure: AtomicStructure, atom) -> str:
-    """Atom ID that does not depend on file order, e.g. "1:A:25:ASP:OD1:."
-
-    Format: model:chain:residue number:residue name:atom name:alternate
-    location ("." when there is none).
-    """
+    """Atom ID that does not depend on file order, e.g. "1:A:25:ASP:OD1:."."""
     alt_loc = str(getattr(atom, "alt_loc", "")).strip() or "."
     return f"{model_label(structure)}:{residue_id(atom.residue)}:{atom.name}:{alt_loc}"
 
 
 def residue_sort_value(value):
-    """Sort key that puts numeric residue numbers in numeric order.
-
-    Numbers sort before anything that is not a number.
-    """
+    """Sort key that puts residue numbers in numeric order."""
     try:
         return (0, int(value))
     except (TypeError, ValueError):
         return (1, str(value))
 
 
-# ---------------------------------------------------------------------------
-# Small helpers: atoms and geometry
-# ---------------------------------------------------------------------------
+# atoms and geometry
 
 def is_hydrogen(atom) -> bool:
     return atom.element.number == 1
@@ -182,18 +125,13 @@ def bond_angle(a, b, c) -> float:
     b_to_a = coordinates(a) - coordinates(b)
     b_to_c = coordinates(c) - coordinates(b)
     cosine = np.dot(b_to_a, b_to_c) / (np.linalg.norm(b_to_a) * np.linalg.norm(b_to_c))
-    # Rounding can push the cosine just past +-1, which arccos rejects.
+    # Rounding can push the cosine just past 1.
     cosine = np.clip(cosine, -1.0, 1.0)
     return float(np.arccos(cosine))
 
 
 def atom_fields(prefix: str, atom, name_field: str = "atom_name") -> dict[str, object]:
-    """CSV columns that describe one atom, e.g. donor_serial, donor_chain, ...
-
-    ``prefix`` starts each column name ("donor", "atom1", ...). ``name_field``
-    is the column for the atom name ("atom_name" in the H-bond table, "name"
-    in the covalent table). If ``atom`` is None every column is blank.
-    """
+    """CSV columns for one atom, e.g. donor_serial, donor_chain. Blank if atom is None."""
     if atom is None:
         return {
             f"{prefix}_serial": "",
@@ -216,9 +154,7 @@ def atom_fields(prefix: str, atom, name_field: str = "atom_name") -> dict[str, o
     }
 
 
-# ---------------------------------------------------------------------------
-# Small helpers: files
-# ---------------------------------------------------------------------------
+# files
 
 def write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -229,12 +165,7 @@ def write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
 
 
 def read_cif_table(input_path: Path, table_name: str, fields: list[str]) -> list[list[str]]:
-    """Read one table (e.g. "chem_comp_bond") from an mmCIF file.
-
-    Returns one list of values per row, in the order of ``fields``; a field
-    the file does not have comes back as "". Gzipped files are unpacked to a
-    temporary file first.
-    """
+    """Read one table (e.g. "chem_comp_bond") from an mmCIF file, one list per row."""
     if input_path.suffix.lower() == ".gz":
         with tempfile.TemporaryDirectory(prefix="cif_table_") as directory:
             unpacked = Path(directory) / "input.cif"
@@ -244,25 +175,23 @@ def read_cif_table(input_path: Path, table_name: str, fields: list[str]) -> list
 
     rows = []
     for table in get_cif_tables(str(input_path), [table_name]):
-        if table:  # an empty table means the file does not have it
+        if table:
             rows.extend(table.fields(fields, allow_missing_fields=True))
     return rows
 
 
 def cif_value(value) -> str:
-    """An mmCIF value with "?" and "." (which mean "missing") turned into ""."""
+    """Turn the mmCIF missing values "?" and "." into ""."""
     value = str(value).strip()
     if value in {"?", "."}:
         return ""
     return value
 
 
-# ---------------------------------------------------------------------------
 # Atom table
-# ---------------------------------------------------------------------------
 
 def export_atoms(structures, output_path: Path) -> int:
-    """Write one CSV row per atom; return the number of atoms written."""
+    """Write the atom table; return the number of atoms."""
     rows = []
     for structure in structures:
         for atom in structure.atoms:
@@ -291,11 +220,8 @@ def export_atoms(structures, output_path: Path) -> int:
     return len(rows)
 
 
-# ---------------------------------------------------------------------------
-# Covalent bonds: bond order from the input's component templates
-# ---------------------------------------------------------------------------
+# Covalent bonds
 
-# mmCIF bond-order codes in _chem_comp_bond.value_order.
 BOND_ORDERS = {
     "sing": "single",
     "doub": "double",
@@ -307,15 +233,7 @@ AROMATIC_FLAGS = {"Y": "yes", "N": "no"}
 
 
 def read_bond_definitions(input_path: Path) -> dict:
-    """Bond orders from the input file's _chem_comp_bond table.
-
-    That table lists every bond inside each residue type (component), e.g.
-    ALA C-O double. Returns a dictionary:
-
-        (residue name, frozenset of the two atom names) -> (order, aromatic)
-
-    such as ("ALA", frozenset({"C", "O"})) -> ("double", "no").
-    """
+    """Bond orders from _chem_comp_bond, e.g. ("ALA", {"C", "O"}) -> ("double", "no")."""
     fields = ["comp_id", "atom_id_1", "atom_id_2", "value_order", "pdbx_aromatic_flag"]
     definitions = {}
     for component, name1, name2, order_code, aromatic_flag in read_cif_table(
@@ -325,8 +243,7 @@ def read_bond_definitions(input_path: Path) -> dict:
         order = BOND_ORDERS.get(order_code.lower(), "unknown")
         aromatic = AROMATIC_FLAGS.get(aromatic_flag.upper(), "unknown")
         annotation = (order, aromatic)
-        # If the file lists the same bond twice with different orders, do not
-        # pick one: mark it unknown.
+        # Same bond listed twice with different orders: unknown.
         if key in definitions and definitions[key] != annotation:
             annotation = ("unknown", "unknown")
         definitions[key] = annotation
@@ -334,39 +251,26 @@ def read_bond_definitions(input_path: Path) -> dict:
 
 
 def covalent_annotation(atom1, atom2, definitions) -> dict[str, str]:
-    """Bond order, aromaticity, and where that came from, for one bond.
-
-    Bond orders are looked up, never guessed from bond lengths.
-    """
+    """Bond order, aromaticity and where they came from, for one bond."""
     same_residue = atom1.residue is atom2.residue
     key = (atom1.residue.name, frozenset((atom1.name, atom2.name)))
     if same_residue and key in definitions:
         order, aromatic = definitions[key]
         source = "input_chem_comp_bond"
     elif is_hydrogen(atom1) or is_hydrogen(atom2):
-        # Bonds to hydrogen are always single. This also covers hydrogens that
-        # ChimeraX added, whose names may not match the template.
+        # Bonds to hydrogen are single.
         order, aromatic, source = "single", "no", "hydrogen_single_bond_rule"
     else:
         order, aromatic, source = "unknown", "unknown", "unknown"
     return {"bond_order": order, "is_aromatic": aromatic, "annotation_source": source}
 
 
-# ---------------------------------------------------------------------------
-# Covalent bonds: disulfides
-# ---------------------------------------------------------------------------
+# Disulfides
 
 def read_disulfide_records(input_path: Path) -> tuple[set[frozenset], int]:
-    """Disulfide bonds listed in the input file's _struct_conn table.
+    """Disulfides listed in _struct_conn.
 
-    Returns ``(pairs, symmetry_records)``:
-
-    * ``pairs`` is a set of disulfides. Each one is a frozenset of the two
-      sulfur atoms, each atom written as (chain, residue number, insertion
-      code, atom name), e.g. ("A", "6", "", "SG"). See ``disulfide_atom_key``.
-    * ``symmetry_records`` counts disulfides to a copy of the molecule in the
-      crystal (a "symmetry mate"). Their partner atom is not in the model, so
-      they are counted but not returned.
+    Returns (pairs, symmetry_records). Disulfides to a symmetry copy are only counted.
     """
     fields = [
         "conn_type_id",
@@ -380,9 +284,9 @@ def read_disulfide_records(input_path: Path) -> tuple[set[frozenset], int]:
     for row in read_cif_table(input_path, "struct_conn", fields):
         record = dict(zip(fields, row))
         if record["conn_type_id"].lower() != "disulf":
-            continue  # some other kind of connection
+            continue
 
-        # "1_555" (or blank) means the partner is in the deposited model itself.
+        # "1_555" or blank means both atoms are in the model.
         symmetry1 = cif_value(record["ptnr1_symmetry"])
         symmetry2 = cif_value(record["ptnr2_symmetry"])
         if symmetry1 not in {"", "1_555"} or symmetry2 not in {"", "1_555"}:
@@ -406,20 +310,20 @@ def read_disulfide_records(input_path: Path) -> tuple[set[frozenset], int]:
 
 
 def disulfide_atom_key(atom) -> tuple[str, str, str, str]:
-    """(chain, residue number, insertion code, atom name), as in _struct_conn."""
+    """(chain, residue number, insertion code, atom name)."""
     residue = atom.residue
     return (str(residue.chain_id).strip(), str(residue.number), insertion_code(residue),
             atom.name)
 
 
 def is_disulfide(atom1, atom2) -> bool:
-    """True for a covalent bond between two sulfur atoms in different residues."""
+    """True for an S-S bond between two residues."""
     both_sulfur = atom1.element.number == 16 and atom2.element.number == 16
     return both_sulfur and atom1.residue is not atom2.residue
 
 
 def _disulfide_atom_position(atom):
-    """Sort key: chain, then residue number, then the rest of the atom key."""
+    """Sort key: chain, then residue number."""
     return (display_chain_id(atom.residue.chain_id),
             residue_sort_value(atom.residue.number),
             disulfide_atom_key(atom))
@@ -433,18 +337,7 @@ def _disulfide_atom_label(atom) -> str:
 
 
 def disulfide_summary(structure, records: set[frozenset]) -> dict[str, object]:
-    """The model's disulfide bonds, compared with the input's records.
-
-    ``records`` comes from ``read_disulfide_records``. Returns:
-
-    * ``bonds``: one label per disulfide, e.g. "A:CYS6:SG -- A:CYS127:SG",
-      sorted by chain and residue number;
-    * ``in_input``: disulfides in the model that the input lists;
-    * ``not_in_input``: disulfides in the model that the input does not list;
-    * ``input_not_bonded``: disulfides the input lists whose two atoms are
-      both in the model but are not bonded to each other.
-    """
-    # Each disulfide as a pair of atoms, lower chain/residue first.
+    """The model's disulfides compared with the input's records."""
     bonded_pairs = []
     for bond in structure.bonds:
         if is_disulfide(*bond.atoms):
@@ -452,14 +345,13 @@ def disulfide_summary(structure, records: set[frozenset]) -> dict[str, object]:
             bonded_pairs.append(pair)
     bonded_pairs.sort(key=lambda pair: [_disulfide_atom_position(atom) for atom in pair])
 
-    # The same disulfides written the way the input's records are.
     bonded_keys = set()
     for atom1, atom2 in bonded_pairs:
         bonded_keys.add(frozenset((disulfide_atom_key(atom1), disulfide_atom_key(atom2))))
 
     atoms_in_model = {disulfide_atom_key(atom) for atom in structure.atoms}
     input_not_bonded = 0
-    for record in records - bonded_keys:  # deposited, but not bonded in the model
+    for record in records - bonded_keys:
         if all(atom_key in atoms_in_model for atom_key in record):
             input_not_bonded += 1
 
@@ -475,19 +367,12 @@ def disulfide_summary(structure, records: set[frozenset]) -> dict[str, object]:
     }
 
 
-# ---------------------------------------------------------------------------
 # Covalent bond table
-# ---------------------------------------------------------------------------
 
 def export_covalent_bonds(
     structures, output_path: Path, definitions, disulfides: set[frozenset] | None = None
 ) -> tuple[int, int]:
-    """Write one CSV row per covalent bond.
-
-    ``definitions`` comes from ``read_bond_definitions`` and ``disulfides``
-    (optional) from ``read_disulfide_records``. Returns (number of bonds,
-    number of bonds whose order is unknown).
-    """
+    """Write the covalent bond table; return (bonds, bonds with unknown order)."""
     rows = []
     for structure in structures:
         for bond in structure.bonds:
@@ -511,7 +396,6 @@ def export_covalent_bonds(
                 if disulfides is not None:
                     key = frozenset((disulfide_atom_key(atom1), disulfide_atom_key(atom2)))
                     row["disulfide_in_input"] = "yes" if key in disulfides else "no"
-                # An S-S bond is a single bond.
                 if row["bond_order"] == "unknown":
                     row["bond_order"] = "single"
                     row["is_aromatic"] = "no"
@@ -530,28 +414,20 @@ def export_covalent_bonds(
     return len(rows), unknown_orders
 
 
-# ---------------------------------------------------------------------------
-# Hydrogen bonds: the Mayo energy
-#
-# Energy function from Dahiyat, Gordon & Mayo (1997) Protein Sci 6:1333-1337,
-# implemented as in KGS's kgs_prepare.py (ExcitedStates/KGS), including its
-# geometric limits, acceptor-base choice, plane normals, and default cutoff.
-# ---------------------------------------------------------------------------
+# Mayo H-bond energy (Dahiyat, Gordon & Mayo 1997), as in KGS kgs_prepare.py
 
-MAYO_D0_KCAL = 8.0  # well depth, kcal/mol
-MAYO_R0_A = 2.8  # ideal donor-acceptor distance, Angstrom
-MAYO_PSI0 = np.radians(109.5)  # ideal H-acceptor-base angle for sp3 acceptors
-# H-bonds with energy below this are kept (KGS / Kinematic Flexibility
-# Analysis default; KINARI leaves the cutoff to the user).
-MAYO_ENERGY_CUTOFF_KCAL = -1.0
+MAYO_D0_KCAL = 8.0
+MAYO_R0_A = 2.8
+MAYO_PSI0 = np.radians(109.5)
+MAYO_ENERGY_CUTOFF_KCAL = -1.0  # KGS default
 
-# sp3 / sp2 hybridization from ChimeraX's IDATM atom types (same table as KGS).
+# Hybridization from ChimeraX atom types.
 SP3_IDATM = {"C3", "N3+", "N3", "O3", "S3+", "S3", "P3+"}
 SP2_IDATM = {"C2", "Car", "Cac", "N2+", "N2", "Npl", "Ng+", "Ntr", "O2", "O3-", "O2-", "S2"}
 
 
 def hybridization(atom) -> int | None:
-    """3 for an sp3 atom, 2 for sp2, None for anything else (e.g. sp1)."""
+    """3 for sp3, 2 for sp2, otherwise None."""
     idatm_type = getattr(atom, "idatm_type", "")
     if idatm_type in SP3_IDATM:
         return 3
@@ -561,18 +437,13 @@ def hybridization(atom) -> int | None:
 
 
 def neighbors_in_file_order(atom) -> list:
-    """The atom's covalently bonded neighbors: heavy atoms first, then
-    hydrogens, each in file (serial number) order. A fixed order makes the
-    energy reproducible.
-    """
+    """Bonded neighbors, heavy atoms first, in serial number order."""
     return sorted(atom.neighbors, key=lambda neighbor: (is_hydrogen(neighbor),
                                                         neighbor.serial_number))
 
 
 def acceptor_base(acceptor):
-    """The atom the acceptor is bonded to (its first heavy-atom neighbor),
-    e.g. the C of a C=O acceptor. None if the acceptor has no neighbors.
-    """
+    """The atom bonded to the acceptor, e.g. the C of C=O."""
     neighbors = neighbors_in_file_order(acceptor)
     if not neighbors:
         return None
@@ -586,14 +457,7 @@ def unit_normal(origin, point1, point2) -> np.ndarray:
 
 
 def sp2_plane_normal(center, acceptor=None, hydrogen=None) -> np.ndarray | None:
-    """Normal of the plane of an sp2 atom and its neighbors (KGS's rule).
-
-    * 3 or more neighbors: the plane through the first three neighbors.
-    * 2 neighbors: the plane through the atom and its two neighbors.
-    * 1 neighbor (only used for the acceptor base): the plane through the
-      acceptor, the base (``center``) and the donor hydrogen.
-    Returns None if no plane can be defined.
-    """
+    """Normal of the plane of an sp2 atom and its neighbors, as in KGS."""
     neighbor_coords = [coordinates(neighbor) for neighbor in neighbors_in_file_order(center)]
     if len(neighbor_coords) >= 3:
         return unit_normal(neighbor_coords[0], neighbor_coords[1], neighbor_coords[2])
@@ -605,21 +469,7 @@ def sp2_plane_normal(center, acceptor=None, hydrogen=None) -> np.ndarray | None:
 
 
 def mayo_energy(donor, hydrogen, acceptor) -> tuple[float | None, str]:
-    """Mayo H-bond energy in kcal/mol (more negative = stronger).
-
-    Returns ``(energy, "")``, or ``(None, reason)`` when the energy cannot be
-    computed (the reason ends up in the CSV's energy_note column).
-
-        E = D0 [5 (R0/R)^12 - 6 (R0/R)^10] F
-
-    R is the donor-acceptor distance and F an angular term that depends on
-    whether the donor and acceptor are sp2 or sp3:
-
-        sp3 donor, sp3 acceptor: cos^2(theta) cos^2(psi - 109.5)
-        sp3 donor, sp2 acceptor: cos^2(theta) cos^2(psi)
-        sp2 donor, sp3 acceptor: cos^4(theta)
-        sp2 donor, sp2 acceptor: cos^2(theta) cos^2(max(phi, psi))
-    """
+    """Mayo energy in kcal/mol. Returns (energy, "") or (None, reason)."""
     if hydrogen is None:
         return None, "no explicit donor hydrogen"
     base = acceptor_base(acceptor)
@@ -633,11 +483,11 @@ def mayo_energy(donor, hydrogen, acceptor) -> tuple[float | None, str]:
         return None, (f"unsupported hybridization (donor {donor_type}, "
                       f"acceptor {acceptor_type})")
 
-    r = distance(donor, acceptor)               # donor ... acceptor distance
-    theta = bond_angle(donor, hydrogen, acceptor)  # angle at the hydrogen
-    psi = bond_angle(hydrogen, acceptor, base)     # angle at the acceptor
+    r = distance(donor, acceptor)
+    theta = bond_angle(donor, hydrogen, acceptor)
+    psi = bond_angle(hydrogen, acceptor, base)
 
-    # Outside these limits the function is not defined (as in KGS).
+    # Limits from KGS.
     if r < 2.5 or r > 3.9:
         return None, f"outside Mayo geometry (D..A {r:.2f} A not in 2.5-3.9)"
     if theta < np.pi / 2:
@@ -657,40 +507,30 @@ def mayo_energy(donor, hydrogen, acceptor) -> tuple[float | None, str]:
         angular_term = cos2_theta * np.cos(psi) ** 2
     elif donor_sp == 2 and acceptor_sp == 3:
         angular_term = cos2_theta ** 2
-    else:  # sp2 donor, sp2 acceptor
+    else:
         donor_normal = sp2_plane_normal(donor)
         if donor_normal is None:
             return None, "sp2 donor plane undefined (fewer than 2 neighbors)"
         base_normal = sp2_plane_normal(base, acceptor, hydrogen)
-        # phi: angle between the donor's plane and the acceptor base's plane.
+        # phi: angle between the two sp2 planes.
         cosine = np.clip(np.dot(donor_normal, base_normal), -1.0, 1.0)
         phi = float(np.arccos(cosine))
         if phi < np.pi / 2:
-            phi = np.pi - phi  # use the supplement, so phi is between 90 and 180 degrees
+            phi = np.pi - phi
         angular_term = cos2_theta * np.cos(max(phi, psi)) ** 2
 
     return float(distance_term * angular_term), ""
 
 
-# ---------------------------------------------------------------------------
-# Hydrogen bonds: keep only those below the energy cutoff
-#
-# ChimeraX's "hbonds" command draws each H-bond it finds as a "pseudobond"
-# (a dashed line that is not a real bond) in the model's "hydrogen bonds"
-# group. The steps below score every H-bond and delete the pseudobonds of the
-# weak ones, so the saved session only shows the H-bonds that were kept.
-# ---------------------------------------------------------------------------
+# H-bond filter. ChimeraX draws each H-bond as a pseudobond; weak ones are deleted.
 
 def atom_pair_key(structure, atom1, atom2) -> tuple[str, str]:
-    """The two atoms' stable IDs, sorted, so the order of the atoms does not matter."""
+    """Sorted stable IDs of two atoms."""
     return tuple(sorted([stable_atom_id(structure, atom1), stable_atom_id(structure, atom2)]))
 
 
 def hbond_pseudobonds_by_atoms(structure) -> dict[tuple[str, str], list]:
-    """The model's H-bond pseudobonds, looked up by their two atoms.
-
-    Returns {atom_pair_key of the two end atoms: [pseudobonds]}.
-    """
+    """The model's H-bond pseudobonds, keyed by atom_pair_key."""
     group = structure.pseudobond_group("hydrogen bonds", create_type=None)
     if group is None:
         return {}
@@ -702,11 +542,7 @@ def hbond_pseudobonds_by_atoms(structure) -> dict[tuple[str, str], list]:
 
 
 def choose_hydrogen(structure, donor, acceptor, pseudobonds_by_atoms):
-    """The donor hydrogen to use for this H-bond, or None if it has none.
-
-    ChimeraX draws an H-bond from the donor's hydrogen when there is one; use
-    that hydrogen. Otherwise use the donor hydrogen closest to the acceptor.
-    """
+    """The donor hydrogen ChimeraX drew the H-bond from, else the closest one."""
     hydrogens = [atom for atom in neighbors_in_file_order(donor) if is_hydrogen(atom)]
     for hydrogen in hydrogens:
         if atom_pair_key(structure, hydrogen, acceptor) in pseudobonds_by_atoms:
@@ -717,10 +553,7 @@ def choose_hydrogen(structure, donor, acceptor, pseudobonds_by_atoms):
 
 
 def find_pseudobond_key(structure, donor, hydrogen, acceptor, pseudobonds_by_atoms):
-    """Key of the pseudobond ChimeraX drew for this H-bond, or None.
-
-    It is drawn from the hydrogen if there is one, otherwise from the donor.
-    """
+    """Key of the pseudobond for this H-bond, or None."""
     for end in (hydrogen, donor):
         if end is None:
             continue
@@ -767,7 +600,7 @@ def hbond_row(structure, donor, hydrogen, acceptor, energy, note, retained,
 
 
 def structure_counts(structure) -> dict[str, int]:
-    """Atom, covalent-bond and residue counts, to check that nothing else changed."""
+    """Atom, bond and residue counts."""
     return {
         "atoms": len(structure.atoms),
         "covalent_bonds": len(structure.bonds),
@@ -783,17 +616,8 @@ def filter_hbonds_by_mayo_energy(
     include_intraresidue: bool,
     cutoff: float = MAYO_ENERGY_CUTOFF_KCAL,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
-    """Score every H-bond with the Mayo energy; delete the weak ones' pseudobonds.
-
-    An H-bond is kept when its energy is below ``cutoff``. Only pseudobonds
-    are deleted; the function checks that atoms, covalent bonds and residues
-    are unchanged.
-
-    Returns ``(rows, summary)``: one CSV row per H-bond found (kept or not),
-    and counts for the report.
-    """
-    # 1. Ask ChimeraX for the H-bonds, with the same settings as the "hbonds"
-    #    command that drew them.
+    """Score each H-bond and delete pseudobonds above the cutoff. Returns (rows, summary)."""
+    # Find H-bonds with the same settings as the hbonds command.
     if relaxed_criteria:
         dist_slop, angle_slop = rec_dist_slop, rec_angle_slop
     else:
@@ -806,11 +630,11 @@ def filter_hbonds_by_mayo_energy(
         donor_acceptor_pairs = [(donor, acceptor) for donor, acceptor in donor_acceptor_pairs
                                 if donor.residue is not acceptor.residue]
 
-    # 2. Score each H-bond and note which pseudobond it belongs to.
+    # Score each H-bond.
     pseudobonds_by_atoms = hbond_pseudobonds_by_atoms(structure)
     rows = []
-    used_keys = set()      # pseudobonds that belong to some H-bond
-    retained_keys = set()  # pseudobonds that belong to a kept H-bond
+    used_keys = set()
+    retained_keys = set()
     for donor, acceptor in donor_acceptor_pairs:
         hydrogen = choose_hydrogen(structure, donor, acceptor, pseudobonds_by_atoms)
         energy, note = mayo_energy(donor, hydrogen, acceptor)
@@ -825,8 +649,7 @@ def filter_hbonds_by_mayo_energy(
         rows.append(hbond_row(structure, donor, hydrogen, acceptor, energy, note, retained,
                               relaxed_criteria))
 
-    # 3. Delete a pseudobond only if none of the H-bonds drawn on it was kept.
-    #    (Normally each pseudobond belongs to exactly one H-bond.)
+    # Delete pseudobonds of weak H-bonds.
     pseudobonds_to_delete = []
     for key in sorted(used_keys - retained_keys):
         pseudobonds_to_delete.extend(pseudobonds_by_atoms[key])
@@ -834,7 +657,6 @@ def filter_hbonds_by_mayo_energy(
     counts_before = structure_counts(structure)
     group = structure.pseudobond_group("hydrogen bonds", create_type=None)
     for pseudobond in pseudobonds_to_delete:
-        # PseudobondGroup has delete_pseudobond (singular) in ChimeraX 1.12.
         group.delete_pseudobond(pseudobond)
     counts_after = structure_counts(structure)
     if counts_before != counts_after:
@@ -842,7 +664,6 @@ def filter_hbonds_by_mayo_energy(
             f"Removing H-bond pseudobonds changed the structure: {counts_before} -> {counts_after}"
         )
 
-    # 4. Sort the rows and count.
     rows.sort(key=lambda row: (
         str(row["model"]),
         str(row["donor_chain"]), residue_sort_value(row["donor_residue_number"]),
@@ -866,12 +687,10 @@ def filter_hbonds_by_mayo_energy(
     return rows, summary
 
 
-# ---------------------------------------------------------------------------
-# Inspection: what the launcher shows before asking what to keep
-# ---------------------------------------------------------------------------
+# Inspection
 
 def chain_class(polymer_types: set[int]) -> str:
-    """"protein", "nucleic acid", "mixed polymer" or "non-polymer"."""
+    """Chain type, e.g. "protein"."""
     if polymer_types == {Residue.PT_AMINO}:
         return "protein"
     if polymer_types == {Residue.PT_NUCLEIC}:
@@ -882,7 +701,7 @@ def chain_class(polymer_types: set[int]) -> str:
 
 
 def component_class(residue) -> str:
-    """"ion", "ligand" or "non-polymer", from ChimeraX's structure categories."""
+    """"ion", "ligand" or "non-polymer"."""
     categories = {atom.structure_category for atom in residue.atoms}
     if "ions" in categories:
         return "ion"
@@ -892,7 +711,7 @@ def component_class(residue) -> str:
 
 
 def preview(items: list[str], limit: int = 8) -> str:
-    """The first few items, comma-separated, with "..." if there are more."""
+    """First few items, comma-separated."""
     text = ", ".join(items[:limit])
     if len(items) > limit:
         text += " ..."
@@ -900,7 +719,7 @@ def preview(items: list[str], limit: int = 8) -> str:
 
 
 def describe_chains(structure, polymer, others, waters) -> list[dict]:
-    """One summary per chain: its class and residue/atom counts."""
+    """One summary per chain."""
     descriptions = {}
     for chain in structure.chains:
         descriptions[display_chain_id(chain.chain_id)] = str(getattr(chain, "description", "")
@@ -926,7 +745,7 @@ def describe_chains(structure, polymer, others, waters) -> list[dict]:
 
 
 def describe_components(others) -> list[dict]:
-    """One summary per ligand/ion (non-polymer, non-water residue)."""
+    """One summary per ligand or ion."""
     components = []
     for residue in others:
         components.append({
@@ -945,7 +764,7 @@ def describe_components(others) -> list[dict]:
 
 
 def structure_warnings(structure, polymer) -> list[str]:
-    """Problems worth showing before curation (nothing here is repaired)."""
+    """Problems to show before curation."""
     warnings = []
 
     alternates = sorted({residue_id(atom.residue) for atom in structure.atoms
@@ -960,7 +779,7 @@ def structure_warnings(structure, polymer) -> list[str]:
             if residue.is_missing_heavy_template_atoms():
                 missing_heavy.append(residue_id(residue))
         except RuntimeError:
-            pass  # no template for this residue type
+            pass
     if missing_heavy:
         warnings.append(f"Missing heavy atoms detected in {len(missing_heavy)} residue(s): "
                         f"{preview(missing_heavy)}")
@@ -980,12 +799,12 @@ def structure_warnings(structure, polymer) -> list[str]:
 
 
 def inspect_atomic_structure(structure: AtomicStructure) -> dict[str, object]:
-    """Summary of one model: chains, components, waters and warnings."""
+    """Summary of one model."""
     residues = list(structure.residues)
     polymer = [r for r in residues if r.polymer_type != Residue.PT_NONE]
     non_polymer = [r for r in residues if r.polymer_type == Residue.PT_NONE]
     waters = [r for r in non_polymer if is_water(r)]
-    others = [r for r in non_polymer if not is_water(r)]  # ligands and ions
+    others = [r for r in non_polymer if not is_water(r)]
 
     return {
         "model_id": model_label(structure),
@@ -1001,7 +820,7 @@ def inspect_atomic_structure(structure: AtomicStructure) -> dict[str, object]:
 
 
 def inspection_manifest(input_path: Path, structures) -> dict[str, object]:
-    """The "inspect" result: a summary of every model in the file."""
+    """Summary of every model in the file."""
     models = [inspect_atomic_structure(structure) for structure in structures]
     if len(models) > 1:
         for model in models:
@@ -1010,9 +829,7 @@ def inspection_manifest(input_path: Path, structures) -> dict[str, object]:
     return {"schema_version": 1, "input_path": str(input_path), "models": models}
 
 
-# ---------------------------------------------------------------------------
 # Report
-# ---------------------------------------------------------------------------
 
 def readable_name(name: str) -> str:
     """"exported_atoms" -> "Exported atoms"."""
@@ -1020,7 +837,7 @@ def readable_name(name: str) -> str:
 
 
 def format_curation_report(report: dict[str, object]) -> str:
-    """The plain-text curation report, built from the ``report`` dictionary."""
+    """The text of the curation report."""
     removed = report["removed"]
     lines = [
         "Protein curation report",
@@ -1097,15 +914,10 @@ def format_curation_report(report: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# The curation job, step by step
-# ---------------------------------------------------------------------------
+# Curation
 
 def curate_model(structure: AtomicStructure, job: dict) -> dict[str, object]:
-    """Delete unselected polymer chains and ligands/ions (waters are kept here).
-
-    Returns what was removed, for the report.
-    """
+    """Delete unselected chains and ligands; return what was removed."""
     selected_chains = set(job["selected_chains"])
     kept_components = set(job["kept_components"])
     removed = {"polymer_residues": 0, "components": [], "solvent_residues": 0,
@@ -1113,13 +925,13 @@ def curate_model(structure: AtomicStructure, job: dict) -> dict[str, object]:
 
     to_remove = []
     for residue in list(structure.residues):
-        if residue.polymer_type != Residue.PT_NONE:  # part of a protein/nucleic chain
+        if residue.polymer_type != Residue.PT_NONE:
             if display_chain_id(residue.chain_id) not in selected_chains:
                 removed["polymer_residues"] += 1
                 to_remove.append(residue)
         elif is_water(residue):
-            pass  # waters are handled by "delete solvent", if asked for
-        elif residue_id(residue) not in kept_components:  # a ligand or ion
+            pass  # handled by "delete solvent"
+        elif residue_id(residue) not in kept_components:
             removed["components"].append(residue_id(residue))
             to_remove.append(residue)
 
@@ -1131,7 +943,7 @@ def curate_model(structure: AtomicStructure, job: dict) -> dict[str, object]:
 
 
 def select_model(session, structures, model_number: int):
-    """Keep model number ``model_number`` (1-based) and close the others."""
+    """Keep one model and close the others."""
     if not 1 <= model_number <= len(structures):
         raise RuntimeError(
             f"Model {model_number} is unavailable; found {len(structures)} model(s).")
@@ -1143,7 +955,7 @@ def select_model(session, structures, model_number: int):
 
 
 def remove_unselected(session, structure, job: dict) -> dict[str, object]:
-    """Step 1-2: remove unselected chains/ligands, then all solvent if asked."""
+    """Remove unselected chains and ligands, and solvent if asked."""
     removed = curate_model(structure, job)
     if job.get("delete_solvent", False):
         atoms_before_solvent = len(structure.atoms)
@@ -1155,11 +967,8 @@ def remove_unselected(session, structure, job: dict) -> dict[str, object]:
 
 
 def add_hydrogens_and_hbonds(session, structure, job: dict):
-    """Steps 3-4: add hydrogens, find H-bonds, keep those below the cutoff.
-
-    Returns ``(hbond_rows, energy_filter_summary)``.
-    """
-    model_spec = "#" + model_label(structure)  # e.g. "#1"
+    """Add hydrogens, find H-bonds and filter them by energy."""
+    model_spec = "#" + model_label(structure)
     run(session, f"addh {model_spec}")
 
     relax = "true" if job["relaxed_hbonds"] else "false"
@@ -1178,7 +987,7 @@ def add_hydrogens_and_hbonds(session, structure, job: dict):
 
 def save_structure_and_session(session, structure, structure_path: Path,
                                session_path: Path) -> None:
-    """Step 5: save the cleaned mmCIF and the ChimeraX session (atoms shown)."""
+    """Save the cleaned mmCIF and the ChimeraX session."""
     model_spec = "#" + model_label(structure)
     run(session, f"hide {model_spec} cartoons")
     run(session, f"show {model_spec} atoms")
@@ -1189,7 +998,7 @@ def save_structure_and_session(session, structure, structure_path: Path,
 
 def collect_warnings(session, job: dict, model_number: int, unknown_orders: int,
                      disulfides: dict, energy_filter: dict) -> list[str]:
-    """Warnings for the report: the inspection's, then any found during curation."""
+    """Warnings for the report."""
     warnings = []
     inspected_models = job.get("inspection", {}).get("models", [])
     if model_number <= len(inspected_models):
@@ -1224,7 +1033,7 @@ def collect_warnings(session, job: dict, model_number: int, unknown_orders: int,
 
 
 def curate(session, structures, job: dict, input_path: Path) -> None:
-    """Run a "curate" job (see the job keys at the top of this file)."""
+    """Run a curate job."""
     model_number = int(job["model_number"])
     structure = select_model(session, structures, model_number)
     output = {
@@ -1243,7 +1052,7 @@ def curate(session, structures, job: dict, input_path: Path) -> None:
     hbond_rows, energy_filter = add_hydrogens_and_hbonds(session, structure, job)
     save_structure_and_session(session, structure, output["structure"], output["session"])
 
-    # Step 6: the three tables.
+    # Tables
     atom_count = export_atoms([structure], output["atom"])
     disulfide_records, symmetry_disulfides = read_disulfide_records(input_path)
     bond_definitions = read_bond_definitions(input_path)
@@ -1254,12 +1063,12 @@ def curate(session, structures, job: dict, input_path: Path) -> None:
     write_csv(output["hydrogen"], HYDROGEN_COLUMNS, hbond_rows)
     without_hydrogen = sum(1 for row in hbond_rows if not row["hydrogen_atom_name"])
 
-    # Step 7: the report.
+    # Report
     warnings = collect_warnings(session, job, model_number, unknown_orders, disulfides,
                                 energy_filter)
     if "final_outputs" in job:
         output_files = job["final_outputs"]
-    else:  # no launcher: report where the files were written
+    else:
         output_files = {
             "cleaned_structure": str(output["structure"]),
             "chimerax_session": str(output["session"]),
@@ -1311,7 +1120,7 @@ def curate(session, structures, job: dict, input_path: Path) -> None:
 
 
 def main(session) -> None:
-    """Read the job file named by --job, open the input, and run the job."""
+    """Read the job file and run it."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True, type=Path)
     job = json.loads(parser.parse_args().job.read_text(encoding="utf-8"))
@@ -1335,8 +1144,6 @@ def main(session) -> None:
         raise RuntimeError(f"Unsupported worker action: {action}")
 
 
-# ChimeraX defines a variable called ``session`` when it runs this file as a
-# script, so this starts the job. When tests import the file there is no
-# ``session`` and nothing runs.
+# ChimeraX defines session when it runs this script.
 if "session" in globals():
     main(session)  # noqa: F821

@@ -1,29 +1,5 @@
 #!/usr/bin/env python3
-"""Command-line launcher for the protein curation pipeline.
-
-Run it with normal Python:
-
-    python3 run_pipeline.py 7HVP --chains all --components none --delete-solvent --yes
-
-What happens
-------------
-1. Get the input: a local .cif/.mmcif file, or a 4-character PDB ID that is
-   downloaded from RCSB into a temporary folder.
-2. Ask ChimeraX to inspect it (job action "inspect") and show the user its
-   models, chains, ligands, waters and warnings.
-3. Decide what to keep: the model, polymer chains, ligands, and whether to
-   delete waters. Each choice comes from a command-line option or, if the
-   option was not given, from a question at the terminal.
-4. Ask ChimeraX to curate the structure (job action "curate"), then move the
-   six output files into pipeline_output/<name>/.
-
-ChimeraX does the structural work in ``chimerax_pipeline_worker.py``. This
-script talks to it by writing a JSON "job" file and running
-
-    ChimeraX --nogui --exit --script "chimerax_pipeline_worker.py --job job.json"
-
-The worker's docstring lists every key of a job.
-"""
+"""Command-line launcher for the protein curation pipeline."""
 from __future__ import annotations
 
 import argparse
@@ -44,17 +20,16 @@ import urllib.request
 
 SUPPORTED_SUFFIXES = {".cif", ".mmcif"}
 OUTPUT_ROOT = Path("pipeline_output")
-PDB_ID = re.compile(r"[0-9][A-Za-z0-9]{3}")  # e.g. 7HVP: a digit, then 3 letters/digits
+PDB_ID = re.compile(r"[0-9][A-Za-z0-9]{3}")  # e.g. 7HVP
 RCSB_MMCIF_URL = "https://files.rcsb.org/download/{pdb_id}.cif"
 
 
 class OutputFile(NamedTuple):
-    suffix: str        # end of the file name, e.g. "_atoms.csv" -> 7HVP_atoms.csv
-    job_key: str       # job key that tells the worker where to write it
-    report_name: str   # how the curation report lists it
+    suffix: str
+    job_key: str
+    report_name: str
 
 
-# The six files every curation produces.
 OUTPUTS = {
     "structure": OutputFile("_cleaned.cif", "structure_output", "cleaned_structure"),
     "session": OutputFile("_curated.cxs", "session_output", "chimerax_session"),
@@ -65,12 +40,10 @@ OUTPUTS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Input: a local mmCIF file or a PDB ID downloaded from RCSB
-# ---------------------------------------------------------------------------
+# Input
 
 def input_stem(path: Path) -> str:
-    """File name without extensions: "7HVP.cif" and "7HVP.cif.gz" -> "7HVP"."""
+    """File name without extensions, e.g. "7HVP"."""
     name = path.name
     if name.lower().endswith(".gz"):
         name = name[:-3]
@@ -78,7 +51,7 @@ def input_stem(path: Path) -> str:
 
 
 def validate_input(path: Path) -> Path:
-    """Check that ``path`` is an existing .cif/.mmcif file (optionally .gz)."""
+    """Check that path is an existing .cif or .mmcif file."""
     resolved = path.expanduser().resolve()
     if not resolved.is_file():
         raise ValueError(f"Input file does not exist: {path}")
@@ -92,14 +65,14 @@ def validate_input(path: Path) -> Path:
 
 
 def raise_download_error(pdb_id: str, status: int) -> None:
-    """Turn an HTTP error status from RCSB into a readable error."""
+    """Raise a readable error for an HTTP status."""
     if status == 404:
         raise ValueError(f"PDB entry {pdb_id} was not found at RCSB.")
     raise RuntimeError(f"RCSB download of {pdb_id} failed: HTTP {status}.")
 
 
 def download_pdb_entry(pdb_id: str, directory: Path) -> Path:
-    """Download one entry's mmCIF from the RCSB PDB into ``directory``."""
+    """Download an entry's mmCIF from RCSB."""
     pdb_id = pdb_id.upper()
     url = RCSB_MMCIF_URL.format(pdb_id=pdb_id)
     destination = directory / f"{pdb_id}.cif"
@@ -108,19 +81,17 @@ def download_pdb_entry(pdb_id: str, directory: Path) -> Path:
     try:
         with urllib.request.urlopen(url, timeout=60) as response:
             destination.write_bytes(response.read())
-        return destination  # downloaded with Python
-    except urllib.error.HTTPError as error:  # RCSB answered with an error
+        return destination
+    except urllib.error.HTTPError as error:
         raise_download_error(pdb_id, error.code)
-    except urllib.error.URLError as error:  # could not talk to RCSB at all
+    except urllib.error.URLError as error:
         if not isinstance(error.reason, ssl.SSLCertVerificationError):
             raise RuntimeError(
                 f"Could not download {pdb_id} from RCSB ({error.reason}). Check your "
                 "internet connection, or download the .cif yourself and pass its path."
             ) from error
 
-    # Only reached after an SSL certificate error. python.org's macOS Python
-    # has no CA certificates until its "Install Certificates.command" is run,
-    # but the system curl uses the macOS keychain, so try curl instead.
+    # SSL certificate error: try curl, which uses the macOS keychain.
     status = curl_download(url, destination, pdb_id)
     if status != 200:
         raise_download_error(pdb_id, status)
@@ -128,7 +99,7 @@ def download_pdb_entry(pdb_id: str, directory: Path) -> Path:
 
 
 def curl_download(url: str, destination: Path, pdb_id: str) -> int:
-    """Download ``url`` with the system curl; return the HTTP status code."""
+    """Download url with curl; return the HTTP status code."""
     curl = shutil.which("curl")
     if curl is None:
         raise RuntimeError(
@@ -138,7 +109,7 @@ def curl_download(url: str, destination: Path, pdb_id: str) -> int:
     command = [
         curl, "--silent", "--show-error", "--location", "--max-time", "120",
         "--output", str(destination),
-        "--write-out", "%{http_code}",  # print only the HTTP status code
+        "--write-out", "%{http_code}",
         url,
     ]
     completed = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -150,11 +121,7 @@ def curl_download(url: str, destination: Path, pdb_id: str) -> int:
 
 
 def resolve_input(value: str, download_dir: Path) -> tuple[Path, str]:
-    """Return ``(local mmCIF path, description for the report)``.
-
-    An existing file is used as it is. Otherwise a 4-character PDB ID is
-    downloaded from RCSB into ``download_dir`` (deleted after the run).
-    """
+    """Return (mmCIF path, description). A PDB ID is downloaded first."""
     path = Path(value).expanduser()
     if path.exists() or not PDB_ID.fullmatch(value):
         resolved = validate_input(path)
@@ -165,23 +132,16 @@ def resolve_input(value: str, download_dir: Path) -> tuple[Path, str]:
     return downloaded, f"RCSB PDB {pdb_id} ({RCSB_MMCIF_URL.format(pdb_id=pdb_id)})"
 
 
-# ---------------------------------------------------------------------------
 # ChimeraX
-# ---------------------------------------------------------------------------
 
 def find_chimerax() -> Path:
-    """Path of the ChimeraX program; the first of these places that has it:
-
-    1. the CHIMERAX environment variable;
-    2. ChimeraX*.app in /Applications, then in ~/Applications;
-    3. a ChimeraX or chimerax command on the PATH.
-    """
+    """Find ChimeraX: $CHIMERAX, then /Applications, then the PATH."""
     candidates = []
     if os.environ.get("CHIMERAX"):
         candidates.append(Path(os.environ["CHIMERAX"]).expanduser())
     for applications in (Path("/Applications"), Path.home() / "Applications"):
         found = applications.glob("ChimeraX*.app/Contents/MacOS/ChimeraX")
-        # Reverse sorting tries ChimeraX.app first, then the newest ChimeraX-1.x.app.
+        # Newest version first.
         candidates.extend(sorted(found, reverse=True))
     for command_name in ("ChimeraX", "chimerax"):
         executable = shutil.which(command_name)
@@ -199,12 +159,7 @@ def find_chimerax() -> Path:
 
 def run_chimerax(chimerax: Path, worker: Path, job: dict, directory: Path,
                  *, show_output: bool = False) -> None:
-    """Run the worker script in ChimeraX (no window) on one job.
-
-    The job is written to ``directory/job.json``. With ``show_output`` the
-    ChimeraX log goes straight to the terminal; otherwise it is only shown
-    if ChimeraX fails.
-    """
+    """Run the worker in ChimeraX without a window."""
     job_path = directory / "job.json"
     job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
     script = shlex.join([str(worker), "--job", str(job_path)])
@@ -222,7 +177,7 @@ def run_chimerax(chimerax: Path, worker: Path, job: dict, directory: Path,
 
 
 def inspect_structure(input_path: Path, chimerax: Path, worker: Path) -> dict[str, Any]:
-    """Run the "inspect" job and return its summary of the file's models."""
+    """Run the inspect job and return its result."""
     with tempfile.TemporaryDirectory(prefix="curation_inspect_") as directory_name:
         directory = Path(directory_name)
         output_path = directory / "inspection.json"
@@ -241,11 +196,7 @@ def curate_structure(*, input_path: Path, chimerax: Path, worker: Path,
                      inspection: dict[str, Any], model_number: int, chains: list[str],
                      components: list[str], delete_solvent: bool, hbond_cutoff: float,
                      destinations: dict[str, Path]) -> None:
-    """Run the "curate" job, then move the six outputs to ``destinations``.
-
-    ChimeraX writes into a temporary folder first, so a failed run never
-    leaves half-replaced output behind.
-    """
+    """Run the curate job in a temporary folder, then move the outputs."""
     with tempfile.TemporaryDirectory(prefix="curation_run_") as directory_name:
         directory = Path(directory_name)
         temporary_paths = {}
@@ -268,7 +219,7 @@ def curate_structure(*, input_path: Path, chimerax: Path, worker: Path,
             "final_outputs": {},
         }
         for key, output in OUTPUTS.items():
-            job[output.job_key] = str(temporary_paths[key])  # where ChimeraX writes it
+            job[output.job_key] = str(temporary_paths[key])
             job["final_outputs"][output.report_name] = str(destinations[key])
 
         run_chimerax(chimerax, worker, job, directory, show_output=True)
@@ -284,21 +235,18 @@ def curate_structure(*, input_path: Path, chimerax: Path, worker: Path,
 
 
 def open_chimerax_gui(chimerax: Path, session_path: Path) -> None:
-    """Open the finished ChimeraX session in a separate ChimeraX window."""
+    """Open the session in ChimeraX."""
     subprocess.Popen([str(chimerax), str(session_path)], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)  # keeps running after this script ends
+                     start_new_session=True)
 
 
-# ---------------------------------------------------------------------------
-# Showing the inspection
-# ---------------------------------------------------------------------------
+# Printing the inspection
 
 def render_table(headers: list[str], rows: list[list[object]]) -> str:
-    """A plain-text table with left-aligned columns."""
+    """A plain-text table."""
     text_rows = [[str(value) for value in row] for row in rows]
 
-    # Each column is as wide as its longest entry (header included).
     widths = [len(header) for header in headers]
     for row in text_rows:
         for column, value in enumerate(row):
@@ -315,7 +263,7 @@ def render_table(headers: list[str], rows: list[list[object]]) -> str:
 
 
 def print_inspection(inspection: dict[str, Any], model: dict[str, Any], model_number: int) -> None:
-    """Print one model's chains, components, waters and warnings."""
+    """Print one model's contents."""
     print(f"\nInput: {inspection.get('input_source', inspection['input_path'])}")
     print(f"Model {model_number} of {len(inspection['models'])} "
           f"(ChimeraX model #{model['model_id']})")
@@ -344,16 +292,10 @@ def print_inspection(inspection: dict[str, Any], model: dict[str, Any], model_nu
             print(f"- {warning}")
 
 
-# ---------------------------------------------------------------------------
-# Choices: from command-line options, or asked at the terminal
-# ---------------------------------------------------------------------------
+# Choices from options or prompts
 
 def prompt_value(prompt: str, default: str = "", option: str = "") -> str:
-    """Ask a question at the terminal and return the answer (or ``default``).
-
-    Without a terminal (e.g. in a script), stop with a message naming the
-    command-line ``option`` that would answer the question instead.
-    """
+    """Ask a question; without a terminal, ask for the option instead."""
     if not sys.stdin.isatty():
         raise ValueError(f"No terminal to ask \"{prompt}\"; pass {option} on the command line.")
     suffix = f" [{default}]" if default else ""
@@ -362,13 +304,13 @@ def prompt_value(prompt: str, default: str = "", option: str = "") -> str:
 
 
 def confirm(prompt: str, option: str) -> bool:
-    """Ask a yes/no question; anything but "y"/"yes" counts as no."""
+    """Ask a yes/no question."""
     answer = prompt_value(prompt, "yes/no", option)
     return answer.lower() in {"y", "yes"}
 
 
 def csv_values(value: str | None) -> list[str]:
-    """Split "A, B,A" into ["A", "B"]: trimmed, no blanks, no repeats, order kept."""
+    """Split "A, B,A" into ["A", "B"]."""
     items = []
     for item in (value or "").split(","):
         item = item.strip()
@@ -378,7 +320,7 @@ def csv_values(value: str | None) -> list[str]:
 
 
 def choose_model(inspection: dict[str, Any], requested: int | None) -> int:
-    """The model to curate: from --model, or asked if the file has several."""
+    """The model to curate."""
     count = len(inspection["models"])
     if requested is not None:
         model_number = requested
@@ -396,7 +338,7 @@ def choose_model(inspection: dict[str, Any], requested: int | None) -> int:
 
 
 def choose_chains(model: dict[str, Any], chains_option: str | None) -> list[str]:
-    """Polymer chains to keep: from --chains, or asked (default: all of them)."""
+    """Polymer chains to keep."""
     polymer_chains = []
     for chain in model["chains"]:
         if chain["polymer_residues"] > 0:
@@ -426,14 +368,14 @@ def choose_chains(model: dict[str, Any], chains_option: str | None) -> list[str]
 
 
 def choose_components(model: dict[str, Any], components_option: str | None) -> list[str]:
-    """Ligands/ions to keep: from --components, or asked (default: none)."""
+    """Ligands and ions to keep."""
     if components_option is not None:
         answer = components_option
     elif model["components"]:
         answer = prompt_value("Components to retain (comma-separated IDs, or none)", "none",
                               "--components")
     else:
-        return []  # nothing to choose from, and no option to check
+        return []
 
     if answer.strip().lower() == "none":
         return []
@@ -446,10 +388,10 @@ def choose_components(model: dict[str, Any], components_option: str | None) -> l
 
 
 def choose_solvent(model: dict[str, Any], delete_solvent_option: bool | None) -> bool:
-    """Whether to delete all waters: from --delete-solvent/--keep-solvent, or asked."""
+    """Whether to delete all waters."""
     water_count = int(model.get("waters", {}).get("residues", 0))
     if water_count == 0:
-        return False  # no waters to delete
+        return False
 
     if delete_solvent_option is not None:
         delete_solvent = delete_solvent_option
@@ -466,9 +408,7 @@ def choose_solvent(model: dict[str, Any], delete_solvent_option: bool | None) ->
     return delete_solvent
 
 
-# ---------------------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -487,7 +427,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Non-polymer components to keep, comma-separated IDs as the "
                              "inspection lists them (e.g. A:200:XK2), or 'none'.")
 
-    # args.delete_solvent is True, False, or None (= ask).
+    # None means ask.
     solvent = parser.add_mutually_exclusive_group()
     solvent.add_argument("--delete-solvent", dest="delete_solvent", action="store_true",
                          default=None, help="Delete all solvent (water) molecules.")
@@ -502,7 +442,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("-y", "--yes", action="store_true",
                         help="Start curation without the final 'Continue?' question.")
 
-    # args.open_session is True, False, or None (= ask, if there is a terminal).
+    # None means ask.
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--open", dest="open_session", action="store_true", default=None,
                      help="Open the curated session in the ChimeraX GUI when done.")
@@ -516,7 +456,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def equivalent_command(input_value: str, model_number: int, chains: list[str],
                        components: list[str], delete_solvent: bool, cutoff: float) -> str:
-    """The one-line command that repeats these choices without any questions."""
+    """The command that repeats this run without prompts."""
     words = [
         "python3", "run_pipeline.py", input_value,
         "--model", str(model_number),
@@ -526,25 +466,25 @@ def equivalent_command(input_value: str, model_number: int, chains: list[str],
         "--hbond-cutoff", str(cutoff),
         "--yes",
     ]
-    return shlex.join(words)  # adds quotes where a shell needs them
+    return shlex.join(words)
 
 
 def run_pipeline(args: argparse.Namespace, download_dir: Path) -> int:
-    """Inspect, choose, curate and report. Returns the exit code (0 = success)."""
+    """Inspect, choose and curate. Returns the exit code."""
     chimerax = find_chimerax()
     input_path, input_source = resolve_input(args.input, download_dir)
     worker = Path(__file__).with_name("chimerax_pipeline_worker.py").resolve()
     if not worker.is_file():
         raise RuntimeError(f"Missing ChimeraX worker script: {worker}")
 
-    # 1. Inspect the file and show it.
+    # Inspect
     inspection = inspect_structure(input_path, chimerax, worker)
     inspection["input_source"] = input_source
     model_number = choose_model(inspection, args.model)
     model = inspection["models"][model_number - 1]
     print_inspection(inspection, model, model_number)
 
-    # 2. Decide what to keep.
+    # Choose
     chains = choose_chains(model, args.chains)
     components = choose_components(model, args.components)
     delete_solvent = choose_solvent(model, args.delete_solvent)
@@ -558,7 +498,7 @@ def run_pipeline(args: argparse.Namespace, download_dir: Path) -> int:
                                  delete_solvent, args.hbond_cutoff)
     print("\nSame run without prompts:\n  " + command)
 
-    # 3. Check before overwriting anything.
+    # Check for existing output
     stem = input_stem(input_path)
     output_folder = OUTPUT_ROOT.resolve() / stem
     destinations = {}
@@ -576,7 +516,7 @@ def run_pipeline(args: argparse.Namespace, download_dir: Path) -> int:
         print("Cancelled; no output was changed.")
         return 0
 
-    # 4. Curate.
+    # Curate
     curate_structure(input_path=input_path, chimerax=chimerax, worker=worker,
                      inspection=inspection, model_number=model_number, chains=chains,
                      components=components, delete_solvent=delete_solvent,
@@ -585,9 +525,9 @@ def run_pipeline(args: argparse.Namespace, download_dir: Path) -> int:
     for path in destinations.values():
         print(f"- {path}")
 
-    # 5. Optionally open the result in ChimeraX.
+    # Open in ChimeraX
     open_session = args.open_session
-    if open_session is None:  # not given: ask, but only if someone can answer
+    if open_session is None:
         open_session = sys.stdin.isatty() and confirm("Open session in ChimeraX?", "--open")
     if open_session:
         try:
@@ -600,9 +540,8 @@ def run_pipeline(args: argparse.Namespace, download_dir: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the pipeline; print errors instead of a traceback. Returns the exit code."""
+    """Run the pipeline and print errors. Returns the exit code."""
     args = parse_args(argv)
-    # A downloaded PDB entry is kept here only while the pipeline runs.
     download_dir = Path(tempfile.mkdtemp(prefix="pdb_download_"))
     try:
         return run_pipeline(args, download_dir)
