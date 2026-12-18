@@ -16,6 +16,7 @@ python3 run_pipeline.py 7HVP           # or a PDB ID, downloaded from RCSB
 ### Options
 
 Every choice can be given on the command line. 
+Every choice can be given on the command line. 
 
 ```bash
 python3 run_pipeline.py 7HVP --chains all --components none --delete-solvent --yes --no-open
@@ -64,7 +65,7 @@ pseudobonds. Missing residues or atoms are reported but are not repaired.
 
 `*_covalent_bonds.csv` includes:
 
-- `bond_id`: the two stable atom identifiers, sorted so endpoint order does not matter.
+- `bond_id`: the two stable atom identifiers.
 - `bond_order`: `single`, `double`, `triple`, `aromatic`, `delocalized`, or `unknown`.
 - `is_aromatic`: `yes`, `no`, or `unknown`, recorded separately from bond order.
 - `annotation_source`: `input_chem_comp_bond`, `hydrogen_single_bond_rule`,
